@@ -32,6 +32,7 @@ class PretrainingCollator:
         mlm_mask_probability: float,
         query_mask_probability: float,
         unifrac_incidence: sparse.csr_matrix | None = None,
+        mlm_only: bool = False,
     ) -> None:
         # Observed genera use model IDs, with real genera starting at 2.
         # 已观测菌属使用模型编号，真实菌属从 2 开始。
@@ -44,6 +45,7 @@ class PretrainingCollator:
         self.mlm_mask_probability = mlm_mask_probability
         self.query_mask_probability = query_mask_probability
         self.unifrac_incidence = unifrac_incidence
+        self.mlm_only = mlm_only
 
     def __call__(self, samples: Sequence[dict[str, Any]]) -> dict[str, np.ndarray]:
         # DataLoader supplies a list of variable-length CorpusDataset samples.
@@ -61,39 +63,19 @@ class PretrainingCollator:
         # 元数据 [B]：语料行号和截取前的非零菌属数量。
         rows = np.asarray([item["row_id"] for item in samples], dtype=np.int64)
         richness = np.asarray([item["richness"] for item in samples], dtype=np.int64)
-        # Full corpus column IDs exclude true genera from negative sampling.
-        # 截取前的完整语料列号用于从负例候选中排除真实菌属。
-        supports: list[np.ndarray] = []
         for index, sample in enumerate(samples):
             length = int(sample["genus_ids"].size)
             genus[index, :length] = sample["genus_ids"]
             abundance[index, :length] = sample["abundance"]
             padding[index, :length] = False
-            supports.append(np.asarray(sample["full_indices"], dtype=np.int64))
         # Training updates the shared epoch; validation keeps it at 0.
         # 训练逐轮更新共享 epoch，验证保持为 0。
         epoch = self.shared_epoch.value
         # Independent bool masks [B, L]: Query removes genera; MLM hides abundance.
         # 两个布尔标记 [B, L] 独立且可重叠：Query 移除菌属，MLM 遮盖丰度。
-        query = deterministic_query_mask(
-            padding, rows, seed=self.seed, stream=self.stream, epoch=epoch,
-            probability=self.query_mask_probability,
-        )
         mlm = deterministic_mlm_mask(
             padding, rows, seed=self.seed, stream=self.stream, epoch=epoch,
             probability=self.mlm_mask_probability,
-        )
-        # Negative IDs [B, L]: one per Query positive, zero elsewhere.
-        # 负例编号 [B, L]：每个 Query 正例对应一个负例，其余位置填 0。
-        negatives = deterministic_negative_ids(
-            genus,
-            query,
-            supports,
-            self.observed,
-            rows,
-            seed=self.seed,
-            stream=self.stream,
-            epoch=epoch,
         )
         # Return inputs and targets; the model applies masking and genus removal.
         # 返回输入与任务标记，实际丰度遮盖和菌属移除由模型执行。
@@ -101,13 +83,24 @@ class PretrainingCollator:
             "genus_ids": genus,
             "abundance": abundance,
             "padding_mask": padding,
-            "query_mask": query,
             "mlm_mask": mlm,
-            "negative_genus_ids": negatives,
             "row_ids": rows,
             "richness": richness,
             "corruption_epoch": np.int64(epoch),
         }
+        if not self.mlm_only:
+            query = deterministic_query_mask(
+                padding, rows, seed=self.seed, stream=self.stream, epoch=epoch,
+                probability=self.query_mask_probability,
+            )
+            # Full corpus column IDs exclude true genera from negative sampling.
+            # 截取前的完整菌属集合用于负例排除。
+            supports = [np.asarray(sample["full_indices"], dtype=np.int64) for sample in samples]
+            batch["query_mask"] = query
+            batch["negative_genus_ids"] = deterministic_negative_ids(
+                genus, query, supports, self.observed, rows,
+                seed=self.seed, stream=self.stream, epoch=epoch,
+            )
         if self.unifrac_incidence is not None:
             batch["edge_mass"] = full_composition_edge_mass(samples, self.unifrac_incidence)
         return batch
@@ -115,7 +108,7 @@ class PretrainingCollator:
 
 def batch_to_device(
     batch: dict[str, np.ndarray], device: torch.device
-) -> dict[str, Tensor]:
+) -> dict[str, Tensor | None]:
     """Convert model inputs to tensors on the selected device.
 将模型输入转为张量，放到指定 CPU/GPU；行号与统计信息保留在原 batch。
 """
@@ -125,11 +118,13 @@ def batch_to_device(
         "genus_ids": torch.as_tensor(batch["genus_ids"], device=device, dtype=torch.long),
         "abundance": torch.as_tensor(batch["abundance"], device=device, dtype=torch.float32),
         "padding_mask": torch.as_tensor(batch["padding_mask"], device=device, dtype=torch.bool),
-        "query_mask": torch.as_tensor(batch["query_mask"], device=device, dtype=torch.bool),
         "mlm_mask": torch.as_tensor(batch["mlm_mask"], device=device, dtype=torch.bool),
+        "query_mask": torch.as_tensor(
+            batch["query_mask"], device=device, dtype=torch.bool
+        ) if "query_mask" in batch else None,
         "negative_genus_ids": torch.as_tensor(
             batch["negative_genus_ids"], device=device, dtype=torch.long
-        ),
+        ) if "negative_genus_ids" in batch else None,
     }
     if "edge_mass" in batch:
         arguments["edge_mass"] = torch.as_tensor(

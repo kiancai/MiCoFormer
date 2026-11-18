@@ -17,13 +17,15 @@ def make_config(
     corpus: Path,
     prepared: Path,
     output: Path,
+    *,
+    mlm_only: bool = False,
 ) -> RunConfig:
     """Collect data paths, model parameters, and training settings.
     汇总数据路径、模型参数和训练设置。
     """
     model = ModelConfig()
     # Training defaults are defined in config.py. / 训练默认参数统一在 config.py 设置。
-    training = TrainConfig()
+    training = TrainConfig(mlm_only=True, unifrac_weight=0.0) if mlm_only else TrainConfig()
 
     data = DataConfig(
         corpus=corpus,
@@ -71,11 +73,16 @@ def main() -> None:
         type=Path,
         help="Checkpoint to resume training from. Omit to start a new training run.",
     )
+    parser.add_argument(
+        "--mlm-only", action="store_true",
+        help="Train with only abundance reconstruction (skip Query and UniFrac).",
+    )
     args = parser.parse_args()
     config = make_config(
         args.corpus,
         args.prepared,
         args.output_root,
+        mlm_only=args.mlm_only,
     )
 
     from micoformer.workflows.pretrain import run_training

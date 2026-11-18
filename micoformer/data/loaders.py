@@ -133,6 +133,7 @@ class TrainingData:
                 mlm_mask_probability=config.training.mlm_mask_probability,
                 query_mask_probability=config.training.query_mask_probability,
                 unifrac_incidence=unifrac_assets.incidence if unifrac_assets is not None else None,
+                mlm_only=config.training.mlm_only,
             ),
             **common,
         )
@@ -149,6 +150,7 @@ class TrainingData:
                 mlm_mask_probability=config.training.mlm_mask_probability,
                 query_mask_probability=config.training.query_mask_probability,
                 unifrac_incidence=unifrac_assets.incidence if unifrac_assets is not None else None,
+                mlm_only=config.training.mlm_only,
             ),
             **common,
         )

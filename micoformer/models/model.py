@@ -33,9 +33,13 @@ class MiCoFormer(nn.Module):
         unifrac_lengths: Tensor | None = None,
         teacher_temperature: float = 0.03,
         student_temperature: float = 0.05,
+        mlm_only: bool = False,
     ) -> None:
         super().__init__()
         self.config = config
+        self.mlm_only = mlm_only
+        if mlm_only and unifrac_lengths is not None:
+            raise ValueError("MLM-only training cannot use UniFrac")
         # Tree lengths are training-only targets, not parameters or inference assets.
         # 树枝长度仅用于训练监督，不是参数，也不是推理所需资产。
         self.register_buffer(
@@ -63,6 +67,10 @@ class MiCoFormer(nn.Module):
             config.d_model, config.mlm_head_hidden_dim
         )
         self.query_head = ConcatQueryHead(config.d_model)
+        if mlm_only:
+            # Keep checkpoint keys and initialization intact. Exclude this head from DDP.
+            # 保留 checkpoint 字段和初始化，查询头不参与 DDP。
+            self.query_head.requires_grad_(False)
         if config.lora_rank > 0:
             add_lora(self, config)
 
@@ -71,9 +79,9 @@ class MiCoFormer(nn.Module):
         genus_ids: Tensor,
         abundance: Tensor,
         padding_mask: Tensor,
-        query_mask: Tensor,
+        query_mask: Tensor | None,
         mlm_mask: Tensor,
-        negative_genus_ids: Tensor,
+        negative_genus_ids: Tensor | None,
         edge_mass: Tensor | None = None,
     ) -> dict[str, LossResult]:
         """Compute MiCoFormer losses, including Query-view UniFrac when enabled.
@@ -83,6 +91,11 @@ class MiCoFormer(nn.Module):
         # Encode the MLM and Query views separately with shared parameters.
         # MLM 与 Query 采用不同遮盖视图，分别编码并共用参数。
         mlm_loss, mlm_count = self._mlm_loss(genus_ids, abundance, padding_mask, mlm_mask)
+        objectives = {"mlm": LossResult(mlm_loss, mlm_count, {})}
+        if self.mlm_only:
+            return objectives
+        if query_mask is None or negative_genus_ids is None:
+            raise ValueError("Query training requires a mask and negative genus IDs")
 
         (
             continuous_loss, presence_loss, continuous_count, presence_count, sample_h,
@@ -90,11 +103,8 @@ class MiCoFormer(nn.Module):
             genus_ids, abundance, padding_mask, query_mask, negative_genus_ids
         )
 
-        objectives = {
-            "mlm": LossResult(mlm_loss, mlm_count, {}),
-            "continuous": LossResult(continuous_loss, continuous_count, {}),
-            "presence": LossResult(presence_loss, presence_count, {}),
-        }
+        objectives["continuous"] = LossResult(continuous_loss, continuous_count, {})
+        objectives["presence"] = LossResult(presence_loss, presence_count, {})
         objectives.update(self.sample_objectives(sample_h, edge_mass))
         return objectives
 

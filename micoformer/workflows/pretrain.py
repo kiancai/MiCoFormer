@@ -98,7 +98,8 @@ def _make_optimizer(model: MiCoFormer, config: TrainConfig) -> torch.optim.AdamW
     普通预训练更新全模型；适配更新 LoRA A/B 及显式开启的预测头。
     """
     if model.config.lora_rank == 0:
-        groups = [{"params": list(model.parameters()), "lr": config.learning_rate, "name": "model"}]
+        trainable = [parameter for parameter in model.parameters() if parameter.requires_grad]
+        groups = [{"params": trainable, "lr": config.learning_rate, "name": "model"}]
     else:
         projections = [module for module in model.modules() if isinstance(module, LoRAProjection)]
         groups = [
@@ -118,6 +119,13 @@ def run_training(config: RunConfig, *, resume: Path | None = None) -> Path:
     """Train or resume a run and return its completion-record path.
     开始或恢复训练，返回正常完成记录的路径。
     """
+
+    if config.training.mlm_only and (
+        config.training.unifrac_weight != 0
+        or config.model.lora_rank != 0
+        or config.initialize_from is not None
+    ):
+        raise ValueError("MLM-only ablation requires UniFrac off, LoRA off and no initialization checkpoint")
 
     # Require explicit resume before reusing a run with a saved checkpoint.
     # 已有训练 checkpoint 时，必须显式续训。
@@ -140,7 +148,10 @@ def run_training(config: RunConfig, *, resume: Path | None = None) -> Path:
 
     # Use the fixed loss coefficients for the selected identity type.
     # 使用所选身份输入模式对应的固定损失系数。
-    lambdas = dict(REFERENCE_LAMBDAS[config.model.identity_type])
+    lambdas = (
+        {"mlm": 1.0} if config.training.mlm_only
+        else dict(REFERENCE_LAMBDAS[config.model.identity_type])
+    )
     unifrac_assets = None
     model_options = {}
     objective_notes = {}
@@ -172,7 +183,10 @@ def run_training(config: RunConfig, *, resume: Path | None = None) -> Path:
 
         # Load the original model strictly before adding new low-rank parameters.
         # 先严格加载原模型，再加入新的低秩参数；恢复任务直接由 resume 还原权重。
-        model = MiCoFormer(genus_data.prior_table, replace(config.model, lora_rank=0), **model_options)
+        model = MiCoFormer(
+            genus_data.prior_table, replace(config.model, lora_rank=0),
+            mlm_only=config.training.mlm_only, **model_options,
+        )
 
         # Keep genus names with the model for checkpoint export.
         # 将菌属名称保存在模型中，供 checkpoint 导出。
@@ -270,12 +284,12 @@ def run_training(config: RunConfig, *, resume: Path | None = None) -> Path:
                     "world_size": world,
                     "batch_size_per_rank": config.training.batch_size_per_rank,
 
-                    # Each sample produces separate MLM and Query encoder views.
-                    # 每个样本分别产生 MLM 和 Query 两条编码分支。
+                    # Count training views, excluding the separate validation diagnostic.
+                    # 只统计训练视图，不计验证中的无遮盖诊断。
                     "global_sample_batch": config.training.batch_size_per_rank * world,
                     "encoder_sample_views_per_update": config.training.batch_size_per_rank
                     * world
-                    * 2,
+                    * (1 if config.training.mlm_only else 2),
                     "steps_per_epoch": len(training_data.train_loader),
                     "visible_devices": os.environ.get("CUDA_VISIBLE_DEVICES"),
                     "slurm_job_id": os.environ.get("SLURM_JOB_ID"),
