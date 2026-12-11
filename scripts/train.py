@@ -77,6 +77,10 @@ def main() -> None:
         "--mlm-only", action="store_true",
         help="Train with only abundance reconstruction (skip Query and UniFrac).",
     )
+    parser.add_argument(
+        "--pausable", action="store_true",
+        help="For MLM-only training, save and exit when PAUSE_REQUESTED appears in the run directory.",
+    )
     args = parser.parse_args()
     config = make_config(
         args.corpus,
@@ -86,7 +90,7 @@ def main() -> None:
     )
 
     from micoformer.workflows.pretrain import run_training
-    print(run_training(config, resume=args.resume))
+    print(run_training(config, resume=args.resume, pausable=args.pausable))
 
 
 if __name__ == "__main__":

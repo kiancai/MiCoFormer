@@ -92,11 +92,14 @@ def _save_training_checkpoint(
     rank: int,
     world: int,
     device: torch.device,
+    partial_epoch: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """Gather rank states and save on rank 0. / 汇集各进程状态，由主进程保存。"""
     # Every rank participates; rank 0 receives RNG states in rank order.
     # 所有进程参与，主进程按 rank 顺序收集各自的随机状态。
     local_rng = _capture_rng_state(device)
+    if partial_epoch is not None:
+        local_rng["partial_epoch"] = partial_epoch
     gathered_rng: list[dict[str, Any]] | None = [None] * world if rank == 0 else None  # type: ignore[list-item]
     dist.gather_object(local_rng, gathered_rng, dst=0)
     if rank != 0:
@@ -125,6 +128,14 @@ def _save_training_checkpoint(
         "rng_by_rank": gathered_rng,
         "validation": dict(validation),
     }
+    if partial_epoch is not None:
+        payload["partial_epoch_by_rank"] = [state.pop("partial_epoch") for state in gathered_rng]
+        pause_path = config.output_root / "run/checkpoints/pause.pt"
+        atomic_torch(pause_path, payload)
+        result = {"pause": str(pause_path), "pause_sha256": sha256_file(pause_path)}
+        dist.barrier()
+        return result
+
     # Replace last each epoch; replace best only when validation reaches a new low.
     # 每轮覆盖 last，验证损失刷新最佳值时覆盖 best；两者均支持续训。
     last_path = config.output_root / "run/checkpoints/last.pt"
@@ -180,6 +191,7 @@ def _load_resume(
     rank: int,
     world: int,
     device: torch.device,
+    partial_epoch: dict[str, Any] | None = None,
 ) -> tuple[int, int, float, float, int]:
     """Restore training and return progress counters. / 恢复训练状态并返回进度。"""
     payload = torch.load(path, map_location=device, weights_only=False)
@@ -203,6 +215,11 @@ def _load_resume(
         or len(payload["rng_by_rank"]) != world
     ):
         raise RuntimeError("resume requires a training checkpoint with matching data, config, loss weights, and world size")
+    if "partial_epoch_by_rank" in payload:
+        rank_progress = payload["partial_epoch_by_rank"]
+        if partial_epoch is None or len(rank_progress) != world:
+            raise RuntimeError("resuming within an epoch requires the pausable trainer and all rank states")
+        partial_epoch.update(rank_progress[rank])
     # Restore existing objects; fixed buffers are included in the model state.
     # 恢复已经创建的对象；模型状态包含固定 buffer。
     ddp.module.load_state_dict(payload["model_state_dict"], strict=True)

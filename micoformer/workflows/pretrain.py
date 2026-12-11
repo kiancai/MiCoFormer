@@ -7,6 +7,7 @@ import json
 import math
 import os
 from dataclasses import replace
+from itertools import islice
 from pathlib import Path
 from time import perf_counter
 
@@ -115,7 +116,9 @@ def _make_optimizer(model: MiCoFormer, config: TrainConfig) -> torch.optim.AdamW
     return torch.optim.AdamW(groups, lr=config.learning_rate, weight_decay=config.weight_decay)
 
 
-def run_training(config: RunConfig, *, resume: Path | None = None) -> Path:
+def run_training(
+    config: RunConfig, *, resume: Path | None = None, pausable: bool = False
+) -> Path:
     """Train or resume a run and return its completion-record path.
     开始或恢复训练，返回正常完成记录的路径。
     """
@@ -129,7 +132,10 @@ def run_training(config: RunConfig, *, resume: Path | None = None) -> Path:
 
     # Require explicit resume before reusing a run with a saved checkpoint.
     # 已有训练 checkpoint 时，必须显式续训。
-    if resume is None and (config.output_root / "run/checkpoints/last.pt").exists():
+    if pausable and not config.training.mlm_only:
+        raise ValueError("pausable mode requires --mlm-only")
+    checkpoint_dir = config.output_root / "run/checkpoints"
+    if resume is None and any((checkpoint_dir / name).exists() for name in ("last.pt", "pause.pt")):
         raise RuntimeError(
             "existing training checkpoint found; pass --resume explicitly"
         )
@@ -241,6 +247,9 @@ def run_training(config: RunConfig, *, resume: Path | None = None) -> Path:
         # 记录下一轮编号、累计更新次数、最佳分数和早停状态。
         start_epoch = 0
         global_step = 0
+        partial_epoch = {} if pausable else None
+        pause_requested = config.output_root / "PAUSE_REQUESTED"
+        pause_flag = torch.zeros((), dtype=torch.int32, device=device) if pausable else None
 
         best_score = math.inf
         meaningful_anchor = math.inf
@@ -266,6 +275,7 @@ def run_training(config: RunConfig, *, resume: Path | None = None) -> Path:
                 rank=rank,
                 world=world,
                 device=device,
+                partial_epoch=partial_epoch,
             )
 
         # Only rank 0 writes the shared run record.
@@ -280,6 +290,7 @@ def run_training(config: RunConfig, *, resume: Path | None = None) -> Path:
                     "lambda": lambdas,
                     "start_epoch": start_epoch,
                     "start_global_step": global_step,
+                    **({"start_batch_in_epoch": partial_epoch.get("next_batch", 0)} if pausable else {}),
                     "resume": str(resume.resolve()) if resume is not None else None,
                     "world_size": world,
                     "batch_size_per_rank": config.training.batch_size_per_rank,
@@ -324,8 +335,32 @@ def run_training(config: RunConfig, *, resume: Path | None = None) -> Path:
             torch.cuda.reset_peak_memory_stats(device)
 
             train_statistics = LossStatistics(device)
+            next_batch = 0
+            previous_peak = 0.0
+            if partial_epoch:
+                next_batch = partial_epoch["next_batch"]
+                batches_per_epoch = len(training_data.train_loader)
+                if not 0 < next_batch <= batches_per_epoch or global_step != epoch * batches_per_epoch + next_batch:
+                    raise RuntimeError("partial checkpoint has an inconsistent batch position")
+                epoch_started -= partial_epoch["epoch_seconds"]
+                previous_peak = partial_epoch["peak_reserved_gib"]
+                train_statistics.values = torch.tensor(
+                    partial_epoch["values"], device=device, dtype=torch.float64
+                )
+                train_statistics.layout = partial_epoch["layout"]
+                train_statistics.track_total = partial_epoch["track_total"]
+                partial_epoch.clear()
 
-            for batch_index, batch in enumerate(training_data.train_loader):
+            # Recreate the epoch order, then skip updates already represented by the checkpoint.
+            # 重建当轮确定的组批次序，从保存的下一个批次继续。
+            if next_batch:
+                cpu_rng = torch.get_rng_state()
+                batches = islice(iter(training_data.train_loader), next_batch, None)
+                # Recreating workers consumes a CPU random draw. Preserve the training stream.
+                torch.set_rng_state(cpu_rng)
+            else:
+                batches = iter(training_data.train_loader)
+            for batch_index, batch in enumerate(batches, start=next_batch):
                 # Move model inputs to this GPU; each batch performs one optimizer update.
                 # 将模型输入搬到当前 GPU；每批进行一次参数更新。
                 arguments = batch_to_device(batch, device)
@@ -398,6 +433,59 @@ def run_training(config: RunConfig, *, resume: Path | None = None) -> Path:
                         },
                     )
 
+                batch_done = batch_index + 1
+                if pause_flag is not None and (
+                    batch_done % 10 == 0 or batch_done == len(training_data.train_loader)
+                ):
+                    if rank == 0:
+                        pause_flag.fill_(pause_requested.is_file())
+                    dist.broadcast(pause_flag, src=0)
+                    if pause_flag.item():
+                        if global_step != epoch * len(training_data.train_loader) + batch_done:
+                            raise RuntimeError("cannot checkpoint before the current batch is updated")
+                        saved = _save_training_checkpoint(
+                            config=config,
+                            ddp=ddp,
+                            optimizer=optimizer,
+                            scheduler=scheduler,
+                            epoch=epoch - 1,
+                            global_step=global_step,
+                            best_score=best_score,
+                            meaningful_anchor=meaningful_anchor,
+                            stale_epochs=stale_epochs,
+                            lambdas=lambdas,
+                            preparation=preparation,
+                            validation={},
+                            is_absolute_best=False,
+                            rank=rank,
+                            world=world,
+                            device=device,
+                            partial_epoch={
+                                "next_batch": batch_done,
+                                "epoch_seconds": perf_counter() - epoch_started,
+                                "peak_reserved_gib": max(
+                                    previous_peak, torch.cuda.max_memory_reserved(device) / 2**30
+                                ),
+                                "values": train_statistics.values.detach().cpu().tolist(),
+                                "layout": train_statistics.layout,
+                                "track_total": train_statistics.track_total,
+                            },
+                        )
+                        receipt_path = config.output_root / "audit/pause_receipt.json"
+                        if rank == 0:
+                            receipt = {
+                                "status": "PAUSED",
+                                "epoch": epoch + 1,
+                                "next_batch_in_epoch": batch_done + 1,
+                                "global_step": global_step,
+                                **saved,
+                            }
+                            atomic_json(receipt_path, receipt)
+                            pause_requested.unlink(missing_ok=True)
+                            print(json.dumps(receipt), flush=True)
+                        dist.barrier()
+                        return receipt_path
+
             # Aggregate all ranks; average each loss over its prediction targets.
             # 汇总各进程统计，按各项预测目标数计算损失均值。
             train_statistics.synchronize()
@@ -417,7 +505,7 @@ def run_training(config: RunConfig, *, resume: Path | None = None) -> Path:
             # Report the largest peak reserved memory across GPUs, in GiB.
             # 记录各 GPU 中最大的预留显存峰值，单位 GiB。
             peak = torch.tensor(
-                torch.cuda.max_memory_reserved(device) / 2**30, device=device
+                max(previous_peak, torch.cuda.max_memory_reserved(device) / 2**30), device=device
             )
             dist.all_reduce(peak, op=dist.ReduceOp.MAX)
             peak_reserved = float(peak.cpu())
