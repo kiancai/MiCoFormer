@@ -12,15 +12,25 @@ PAD_TOKEN_ID = 0
 # Learnable genus identity with abundance encoding and a shared mask vector.
 # 可训练的菌属身份、丰度编码与共享遮盖向量。
 class LearnedTokenStem(nn.Module):
-    def __init__(self, config: ModelConfig) -> None:
+    def __init__(self, config: ModelConfig, *, initial_table: Tensor | None = None) -> None:
         super().__init__()
         # Genus table [vocab_size, D]: IDs [B, L] -> vectors [B, L, D].
         # 菌属向量表 [8116, D]：编号 [B, L] 查表得到向量 [B, L, D]。
-        self.genus_embedding = nn.Embedding(
-            config.vocab_size,
-            config.d_model,
-            padding_idx=PAD_TOKEN_ID,
-        )
+        if initial_table is None and config.match_fixed_initialization:
+            # Preserve the backbone's initialization stream in the paired ablation.
+            generator = torch.Generator().manual_seed((torch.initial_seed() + 45_019) % 2**64)
+            initial_table = torch.randn((config.vocab_size, config.d_model), generator=generator)
+            initial_table[PAD_TOKEN_ID].zero_()
+        if initial_table is not None:
+            self.genus_embedding = nn.Embedding.from_pretrained(
+                initial_table.detach().clone(), freeze=False, padding_idx=PAD_TOKEN_ID
+            )
+        else:
+            self.genus_embedding = nn.Embedding(
+                config.vocab_size,
+                config.d_model,
+                padding_idx=PAD_TOKEN_ID,
+            )
         # Abundance MLP: 1 -> H -> D (default 1 -> 64 -> 768), with GELU and LayerNorm.
         # 丰度编码：[B, L, 1] -> [B, L, 64] -> [B, L, D]，经非线性与归一化处理。
         self.abundance_mlp = nn.Sequential(
@@ -79,6 +89,16 @@ class FixedPriorTokenStem(nn.Module):
         )
         self.abundance_mask_embedding = nn.Parameter(torch.empty(config.d_model))
         nn.init.normal_(self.abundance_mask_embedding, mean=0.0, std=0.02)
+        if config.prior_residual_rank:
+            rank = config.prior_residual_rank
+            if rank != 32:
+                raise ValueError("the fixed-prior residual supports rank 32 for this ablation")
+            self.residual_codes = nn.Embedding.from_pretrained(
+                torch.zeros((config.vocab_size, rank)), freeze=False, padding_idx=PAD_TOKEN_ID
+            )
+            self.residual_projection = nn.Parameter(torch.empty(config.d_model, rank))
+            generator = torch.Generator().manual_seed((torch.initial_seed() + 69_917) % 2**64)
+            nn.init.xavier_uniform_(self.residual_projection, generator=generator)
 
     def forward(
         self,
@@ -103,5 +123,32 @@ class FixedPriorTokenStem(nn.Module):
         genus_embedding = F.embedding(
             genus_ids, prior_table, padding_idx=PAD_TOKEN_ID
         )
+        if hasattr(self, "residual_codes"):
+            real_genus_ids = genus_ids.masked_fill(genus_ids < 2, PAD_TOKEN_ID)
+            genus_embedding = genus_embedding + F.linear(self.residual_codes(real_genus_ids), self.residual_projection)
         output = genus_embedding + abundance_embedding
         return output.masked_fill(padding_mask.unsqueeze(-1), 0.0)
+
+    def prior_residual_mean_square(self) -> Tensor:
+        """Mean squared U z over all real genera, without forming the full residual table."""
+        z = self.residual_codes.weight[2:].float()
+        u = self.residual_projection.float()
+        return ((z.T @ z) * (u.T @ u)).sum() / (z.shape[0] * u.shape[0])
+
+    @torch.inference_mode()
+    def prior_residual_diagnostics(self, prior_table: Tensor) -> dict[str, float]:
+        residual = F.linear(self.residual_codes.weight[2:].float(), self.residual_projection.float())
+        magnitude = torch.linalg.vector_norm(residual, dim=1)
+        prior = torch.linalg.vector_norm(prior_table[2:].float(), dim=1)
+        present = magnitude > 0
+        diagnostic = dict(
+            real_genus_nonzero=int(present.sum().item()),
+            residual_rms=float(self.prior_residual_mean_square().sqrt().item()),
+            special_rows_max=float(self.residual_codes.weight[:2].abs().max().item()),
+        )
+        paired = present & (prior > 0)
+        if paired.any():
+            ratios = magnitude[paired] / prior[paired]
+            q50, q95 = torch.quantile(ratios, torch.tensor([.50, .95], device=ratios.device)).tolist()
+            diagnostic.update(relative_norm_median=q50, relative_norm_p95=q95)
+        return diagnostic

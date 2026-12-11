@@ -136,7 +136,7 @@ def _save_training_checkpoint(
         result.update({"best": str(best_path), "best_sha256": sha256_file(best_path)})
     # Keep model-only snapshots at epoch 1 and every 5 epochs; these are for inference.
     # 第 1 轮及每 5 轮保留模型快照，不含优化器等续训状态。
-    if epoch == 0 or (epoch + 1) % 5 == 0:
+    if epoch == 0 or (epoch + 1) % config.training.snapshot_interval == 0:
         milestone_path = config.output_root / f"run/milestones/epoch_{epoch + 1:03d}.pt"
         atomic_torch(
             milestone_path,
@@ -192,6 +192,7 @@ def _load_resume(
         # Expand defaults so checkpoints saved before optional LoRA fields still resume.
         # 补齐新增可选字段的默认值，兼容接入 LoRA 前的普通预训练 checkpoint。
         settings.setdefault("initialize_from", None)
+        settings["data"].setdefault("negative_pool", None)
         settings["model"] = ModelConfig.from_checkpoint_dict(settings["model"]).to_dict()
         settings["training"] = asdict(TrainConfig(**settings["training"]))
         settings["training"].pop("workers_per_rank")

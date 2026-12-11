@@ -17,15 +17,15 @@ class GenusData:
 
 
 def load_genus_data(corpus: str | Path) -> GenusData:
-    """Read the frozen V4.3 prior without repeating its preprocessing.
-    读取 V4.3 固定先验，不重复中心化、缩放或逐属归一化。
+    """Read the compatible frozen prior without repeating preprocessing.
+    读取兼容的发布先验，保持已有数值和词表顺序。
     """
     # Read only genus-level metadata, not the abundance matrix.
     # 只读取菌属层面的特征，不把整个丰度矩阵装入内存。
     with h5py.File(corpus, "r") as source:
         version = source["uns/corpus_version"].asstr()[()]
-        if version != "MCFCorpusV4.3":
-            raise ValueError(f"expected MCFCorpusV4.3, found {version}")
+        if version not in {"MCFCorpusV4.3", "MCFCorpusV4.4"}:
+            raise ValueError(f"unsupported corpus version for the frozen prior: {version}")
         prior = source["varm/genus_prior"][:].astype(np.float32)
         names = tuple(source["var/_index"].asstr()[:])
         observed = np.flatnonzero(source["var/n_samples_observed"][:] > 0).astype(np.int64) + 2

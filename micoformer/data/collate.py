@@ -138,6 +138,15 @@ def batch_to_device(
     return arguments
 
 
+def update_batch_digest(digest: Any, batch: dict[str, np.ndarray]) -> None:
+    """Bind ordered rows, targets, and both view masks before any input transform."""
+    keys = ("row_ids", "genus_ids", "abundance", "padding_mask", "mlm_mask", "query_mask", "negative_genus_ids")
+    for key in keys:
+        array = np.ascontiguousarray(batch[key])
+        digest.update(np.asarray(array.shape, dtype="<i8").tobytes())
+        digest.update(array)
+
+
 def collate_unmasked(samples: Sequence[dict[str, Any]]) -> dict[str, np.ndarray]:
     """Pad samples for extraction, preserving input order and abundance.
 提取时只补齐样本，保持输入顺序和丰度，不生成遮盖或负例。

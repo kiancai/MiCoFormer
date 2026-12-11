@@ -36,6 +36,10 @@ class MiCoFormer(nn.Module):
     ) -> None:
         super().__init__()
         self.config = config
+        if config.prior_residual_rank and config.identity_type != "fixed":
+            raise ValueError("prior residuals require the fixed-prior encoder")
+        if config.initialize_learned_with_prior and config.identity_type != "learned":
+            raise ValueError("learned initialization requires a trainable genus table")
         # Tree lengths are training-only targets, not parameters or inference assets.
         # 树枝长度仅用于训练监督，不是参数，也不是推理所需资产。
         self.register_buffer(
@@ -57,7 +61,8 @@ class MiCoFormer(nn.Module):
         if config.identity_type == "fixed":
             input_stem = FixedPriorTokenStem(config)
         else:
-            input_stem = LearnedTokenStem(config)
+            initial_table = self.prior_table if config.initialize_learned_with_prior else None
+            input_stem = LearnedTokenStem(config, initial_table=initial_table)
         self.backbone = EncoderBackbone(config, input_stem)
         self.mlm_head = AbundanceRegressionHead(
             config.d_model, config.mlm_head_hidden_dim
@@ -130,6 +135,11 @@ class MiCoFormer(nn.Module):
     ) -> tuple[Tensor, Tensor]:
         # Encode unmasked inputs; return token [B, L, D] and sample [B, D] vectors.
         # 不额外遮盖输入，返回 token 表征 [B, L, D] 与样本表征 [B, D]。
+        if self.config.abundance_input != "rclr":
+            empty_mask = torch.zeros_like(padding_mask)
+            abundance, _ = self._prepare_abundance_input(
+                abundance, padding_mask, empty_mask, empty_mask, self.config.abundance_input
+            )
         token_embeddings = self.backbone._encode(
             genus_ids,
             abundance,
@@ -146,25 +156,41 @@ class MiCoFormer(nn.Module):
         padding_mask: Tensor,
         query_mask: Tensor,
         mlm_mask: Tensor,
+        method: str = "rclr",
     ) -> tuple[Tensor, Tensor]:
-        """Recenter already-transformed abundance; return abundance and padding [B, L].
-        对已变换的丰度重新中心化，返回丰度输入与忽略标记 [B, L]。
+        """Transform visible log ratios, keeping full-view regression targets separate.
+        由可见对数比计算输入，回归目标仍取完整视图。
         """
         # Ignore PAD and Query-removed tokens; MLM tokens keep their genus identity.
         # 忽略 PAD 与 Query 移除位置；MLM 位置仍保留菌属身份。
         encoder_padding = padding_mask | query_mask
         visible_mask = ~(encoder_padding | mlm_mask)
 
-        # Visible-only means [B, 1] remove target information carried by the old center.
-        # 仅用可见丰度计算均值 [B, 1]，消除旧中心携带的目标信息。
+        # Both closure and log-ratio centering cancel the shared full-view log offset.
+        # 可见闭合与可见中心化都消去完整视图中成分共享的对数偏移。
         visible_count = visible_mask.sum(1, keepdim=True)
-        visible_sum = (abundance * visible_mask.to(abundance.dtype)).sum(1, keepdim=True)
-        visible_mean = visible_sum / visible_count.to(abundance.dtype)
-
-        # Recenter visible values and zero hidden ones; preserve abundance as targets.
-        # 可见丰度减去均值，隐藏位置置零；原 abundance 保留为预测目标。
-        input_abundance = (abundance - visible_mean).masked_fill(~visible_mask, 0.0)
-        return input_abundance, encoder_padding
+        if method == "rclr":
+            center = abundance.masked_fill(~visible_mask, 0).sum(1, keepdim=True)
+            transformed = abundance - center / visible_count.clamp_min(1)
+        elif method == "fixed_log":
+            usable = abundance.masked_fill(~visible_mask, torch.finfo(abundance.dtype).min)
+            transformed = torch.log1p(1e4 * usable.softmax(dim=1))
+        elif method == "top8":
+            k = min(8, abundance.size(1))
+            selected = abundance.masked_fill(~visible_mask, -torch.inf).topk(k, dim=1).values
+            center = selected.masked_fill(~selected.isfinite(), 0).sum(1, keepdim=True)
+            transformed = abundance - center / visible_count.clamp(min=1, max=k)
+        elif method == "threshold_0p1":
+            usable = abundance.masked_fill(~visible_mask, torch.finfo(abundance.dtype).min)
+            # Use a few float32 rounding units at the inclusive abundance boundary.
+            # 对闭合后的 0.1% 边界保留少量浮点舍入容差。
+            cutoff = 1e-3 * (1 - 4 * torch.finfo(abundance.dtype).eps)
+            reference = visible_mask & (usable.softmax(dim=1) >= cutoff)
+            center = abundance.masked_fill(~reference, 0).sum(1, keepdim=True)
+            transformed = abundance - center / reference.sum(1, keepdim=True).clamp_min(1)
+        else:
+            raise ValueError(f"unsupported abundance input method: {method}")
+        return transformed.masked_fill(~visible_mask, 0.0), encoder_padding
 
     def _mlm_loss(
         self,
@@ -180,7 +206,7 @@ class MiCoFormer(nn.Module):
         # MLM 保留身份，将隐藏丰度替换为可训练的遮盖向量。
         query_mask = torch.zeros_like(mlm_mask)
         centered, encoder_padding = self._prepare_abundance_input(
-            abundance, padding_mask, query_mask, mlm_mask
+            abundance, padding_mask, query_mask, mlm_mask, self.config.abundance_input
         )
         token_embeddings = self.backbone._encode(
             genus_ids,
@@ -217,7 +243,7 @@ class MiCoFormer(nn.Module):
         # Query 移除目标菌属，不额外施加 MLM 丰度遮盖。
         mlm_mask = torch.zeros_like(query_mask)
         centered, encoder_padding = self._prepare_abundance_input(
-            abundance, padding_mask, query_mask, mlm_mask
+            abundance, padding_mask, query_mask, mlm_mask, self.config.abundance_input
         )
         token_embeddings = self.backbone._encode(
             genus_ids,
