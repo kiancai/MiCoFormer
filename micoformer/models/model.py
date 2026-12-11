@@ -7,7 +7,7 @@ from torch import Tensor, nn
 import torch.nn.functional as F
 
 from micoformer.config import ModelConfig
-from .encoder import EncoderBackbone, masked_token_mean
+from .encoder import EncoderBackbone
 from .embeddings import FixedPriorTokenStem, LearnedTokenStem
 from .heads import AbundanceRegressionHead, ConcatQueryHead
 from .lora import add_lora
@@ -63,6 +63,8 @@ class MiCoFormer(nn.Module):
             config.d_model, config.mlm_head_hidden_dim
         )
         self.query_head = ConcatQueryHead(config.d_model)
+        self.cls_token = nn.Parameter(torch.empty(1, 1, config.d_model))
+        nn.init.normal_(self.cls_token, std=0.02)
         if config.lora_rank > 0:
             add_lora(self, config)
 
@@ -122,6 +124,18 @@ class MiCoFormer(nn.Module):
             count = 0
         return {"unifrac": LossResult(loss, count, {"teacher_entropy": entropy, "kl": kl})}
 
+    def _encode_sample(
+        self, genus_ids: Tensor, abundance: Tensor, padding_mask: Tensor
+    ) -> tuple[Tensor, Tensor]:
+        return self.backbone._encode(
+            genus_ids,
+            abundance,
+            padding_mask,
+            abundance_mask=None,
+            prior_table=self.prior_table,
+            cls_token=self.cls_token,
+        )
+
     def unmasked_representations(
         self,
         genus_ids: Tensor,
@@ -130,14 +144,7 @@ class MiCoFormer(nn.Module):
     ) -> tuple[Tensor, Tensor]:
         # Encode unmasked inputs; return token [B, L, D] and sample [B, D] vectors.
         # 不额外遮盖输入，返回 token 表征 [B, L, D] 与样本表征 [B, D]。
-        token_embeddings = self.backbone._encode(
-            genus_ids,
-            abundance,
-            padding_mask,
-            abundance_mask=None,
-            prior_table=self.prior_table,
-        )
-        return token_embeddings, masked_token_mean(token_embeddings, padding_mask)
+        return self._encode_sample(genus_ids, abundance, padding_mask)
 
 
     @staticmethod
@@ -182,12 +189,13 @@ class MiCoFormer(nn.Module):
         centered, encoder_padding = self._prepare_abundance_input(
             abundance, padding_mask, query_mask, mlm_mask
         )
-        token_embeddings = self.backbone._encode(
+        token_embeddings, _ = self.backbone._encode(
             genus_ids,
             centered,
             encoder_padding,
             abundance_mask=mlm_mask,
             prior_table=self.prior_table,
+            cls_token=self.cls_token,
         )
         # Predict one centered-log abundance per token: [B, L, D] -> [B, L].
         # 逐 token 预测中心化对数丰度：[B, L, D] -> [B, L]。
@@ -219,16 +227,7 @@ class MiCoFormer(nn.Module):
         centered, encoder_padding = self._prepare_abundance_input(
             abundance, padding_mask, query_mask, mlm_mask
         )
-        token_embeddings = self.backbone._encode(
-            genus_ids,
-            centered,
-            encoder_padding,
-            abundance_mask=mlm_mask,
-            prior_table=self.prior_table,
-        )
-        # Pool visible tokens into sample vectors [B, D].
-        # 对可见 token 取均值，得到样本向量 [B, D]。
-        sample_h = masked_token_mean(token_embeddings, encoder_padding)
+        _, sample_h = self._encode_sample(genus_ids, centered, encoder_padding)
         # Match each Query target to its sample; indices and candidate IDs are [N].
         # 将每个 Query 目标配到所属样本，样本索引与候选编号均为 [N]。
         sample_indices = torch.where(query_mask)[0]

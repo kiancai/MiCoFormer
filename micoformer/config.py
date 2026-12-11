@@ -32,6 +32,7 @@ class ModelConfig:
     mlm_head_hidden_dim: int = 64
     dropout: float = 0.1
     max_seq_len: int = field(default=512, init=False)
+    sample_representation: Literal["cls"] = field(default="cls", init=False)
     # Zero keeps the ordinary encoder; a positive rank adds LoRA projections.
     # rank 为 0 时使用普通 encoder；大于 0 时添加 LoRA 投影。
     lora_rank: int = 0
@@ -52,7 +53,7 @@ class ModelConfig:
         # Fixed fields are recorded but cannot be constructor arguments.
         # 固定字段仍保存在权重记录中，恢复时核对后不传给构造函数。
         for item in fields(cls):
-            if not item.init and payload[item.name] != item.default:
+            if not item.init and payload.get(item.name) != item.default:
                 raise ValueError(f"checkpoint {item.name} does not match the model structure")
         # Pre-LoRA checkpoints omit these optional model fields.
         # 接入 LoRA 前的 checkpoint 不含这三个可选结构字段。

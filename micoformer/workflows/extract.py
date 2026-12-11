@@ -95,10 +95,8 @@ def extract_representations(
                     with torch.autocast(
                         device_type=target.type, dtype=torch.bfloat16, enabled=use_bf16
                     ):
-                        # Mean-pool valid tokens to one vector per sample [B, D].
-                        # 对有效 token 求均值，得到每个样本一个向量 [B, D]。
-                        _, mean = model.unmasked_representations(**args)
-                    array = mean.float().cpu().numpy()
+                        _, sample_h = model.unmasked_representations(**args)
+                    array = sample_h.float().cpu().numpy()
                     if not np.isfinite(array).all():
                         raise RuntimeError("nonfinite sample embeddings")
                     end = position + array.shape[0]
@@ -112,7 +110,7 @@ def extract_representations(
             # Record source paths, hashes, and the actual inference precision.
             # 记录来源路径、指纹与实际推理精度。
             metadata = {
-                "representation": "unmasked_valid_token_mean",
+                "representation": "unmasked_cls",
                 "model_config": model.config.to_dict(),
                 "rows": len(rows),
                 "checkpoint": str(Path(checkpoint).resolve()),

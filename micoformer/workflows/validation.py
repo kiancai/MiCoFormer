@@ -173,17 +173,17 @@ def _validate_epoch(
         arguments = batch_to_device(batch, device)
         with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
             output = ddp(**arguments)
-            _, mean = ddp.module.unmasked_representations(
+            _, sample_h = ddp.module.unmasked_representations(
                 arguments["genus_ids"], arguments["abundance"], arguments["padding_mask"]
             )
         statistics.update(output, _weighted_loss(output, lambdas))
         # Keep unmasked diagnostics separate from the Query-view training loss.
         # 无遮盖视图诊断与 Query 视图训练目标分开汇总。
-        clean_statistics.update(ddp.module.sample_objectives(mean, arguments.get("edge_mass")))
-        mean64 = mean.float().double()
-        representation_count += mean64.shape[0]
-        sum_h += mean64.sum(0)
-        sum_outer += mean64.T @ mean64
+        clean_statistics.update(ddp.module.sample_objectives(sample_h, arguments.get("edge_mass")))
+        sample_h64 = sample_h.float().double()
+        representation_count += sample_h64.shape[0]
+        sum_h += sample_h64.sum(0)
+        sum_outer += sample_h64.T @ sample_h64
 
     statistics.synchronize()
     for tensor in (representation_count, sum_h, sum_outer):
