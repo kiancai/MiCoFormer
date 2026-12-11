@@ -11,7 +11,7 @@ import torch.distributed as dist
 from torch import Tensor
 from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.utils.data import DataLoader
-from micoformer.data.collate import batch_to_device
+from micoformer.data.collate import batch_to_device, update_batch_digest
 from micoformer.models import LossResult
 
 
@@ -156,6 +156,8 @@ def _validate_epoch(
     lambdas: Mapping[str, float],
     rank: int,
     device: torch.device,
+    unmasked_diagnostics: bool = True,
+    batch_digest: Any = None,
 ) -> dict[str, Any]:
     """Validate without updates, including distributed-sampler padding repeats.
     不更新参数地运行验证，统计包含分布式采样器补齐的重复条目。
@@ -170,13 +172,19 @@ def _validate_epoch(
     sum_h = torch.zeros(dimension, device=device, dtype=torch.float64)
     sum_outer = torch.zeros((dimension, dimension), device=device, dtype=torch.float64)
     for batch in loader:
+        if batch_digest is not None:
+            update_batch_digest(batch_digest, batch)
         arguments = batch_to_device(batch, device)
         with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
             output = ddp(**arguments)
-            _, mean = ddp.module.unmasked_representations(
-                arguments["genus_ids"], arguments["abundance"], arguments["padding_mask"]
-            )
+            if unmasked_diagnostics:
+                _, mean = ddp.module.unmasked_representations(
+                    arguments["genus_ids"], arguments["abundance"], arguments["padding_mask"]
+                )
         statistics.update(output, _weighted_loss(output, lambdas))
+        if not unmasked_diagnostics:
+            representation_count += len(batch["row_ids"])
+            continue
         # Keep unmasked diagnostics separate from the Query-view training loss.
         # 无遮盖视图诊断与 Query 视图训练目标分开汇总。
         clean_statistics.update(ddp.module.sample_objectives(mean, arguments.get("edge_mass")))
@@ -186,7 +194,8 @@ def _validate_epoch(
         sum_outer += mean64.T @ mean64
 
     statistics.synchronize()
-    for tensor in (representation_count, sum_h, sum_outer):
+    moments = (representation_count, sum_h, sum_outer) if unmasked_diagnostics else (representation_count,)
+    for tensor in moments:
         dist.all_reduce(tensor, op=dist.ReduceOp.SUM)
     clean_statistics.synchronize()
     # Finalize on every rank before rank 0 builds and broadcasts its report.
@@ -197,12 +206,13 @@ def _validate_epoch(
         payload = {
             "loss": loss_report,
             "clean_objectives": clean_report.get("objectives", {}),
-            "representation": _spectral_summary(
-                int(representation_count.item()), sum_h.cpu(), sum_outer.cpu()
-            ),
             "row_count": int(representation_count.item()),
             "row_unique_count": len(loader.dataset),
         }
+        if unmasked_diagnostics:
+            payload["representation"] = _spectral_summary(
+                int(representation_count.item()), sum_h.cpu(), sum_outer.cpu()
+            )
     else:
         payload = None
     objects = [payload]

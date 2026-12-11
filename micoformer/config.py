@@ -37,6 +37,7 @@ class ModelConfig:
     lora_rank: int = 0
     lora_alpha: float = 128.0
     lora_dropout: float = 0.05
+    abundance_input: Literal["rclr", "fixed_log", "top8"] = "rclr"
 
     def for_finetuning(self) -> ModelConfig:
         """Enable the reference adapter on the checkpoint's model structure.
@@ -100,6 +101,8 @@ class TrainConfig:
     minimum_lr: float = 1e-6
     early_stopping_patience: int | None = 5
     relative_min_improvement: float = 0.001
+    snapshot_interval: int = 5
+    validation_unmasked_diagnostics: bool = True
 
     @classmethod
     def for_finetuning(cls) -> TrainConfig:
@@ -121,6 +124,7 @@ class DataConfig:
     train_rows: Path
     val_rows: Path
     preparation_manifest: Path
+    negative_pool: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -143,6 +147,7 @@ class RunConfig:
                 train_rows=Path(self.data.train_rows).resolve(),
                 val_rows=Path(self.data.val_rows).resolve(),
                 preparation_manifest=Path(self.data.preparation_manifest).resolve(),
+                negative_pool=Path(self.data.negative_pool).resolve() if self.data.negative_pool is not None else None,
             ),
             output_root=Path(self.output_root).resolve(),
             initialize_from=Path(self.initialize_from).resolve() if self.initialize_from is not None else None,
@@ -155,4 +160,6 @@ class RunConfig:
         value["initialize_from"] = str(self.initialize_from) if self.initialize_from is not None else None
         for key in ("corpus", "train_rows", "val_rows", "preparation_manifest"):
             value["data"][key] = str(value["data"][key])
+        if self.data.negative_pool is not None:
+            value["data"]["negative_pool"] = str(self.data.negative_pool)
         return value
