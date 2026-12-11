@@ -175,6 +175,14 @@ class MiCoFormer(nn.Module):
             selected = abundance.masked_fill(~visible_mask, -torch.inf).topk(k, dim=1).values
             center = selected.masked_fill(~selected.isfinite(), 0).sum(1, keepdim=True)
             transformed = abundance - center / visible_count.clamp(min=1, max=k)
+        elif method == "threshold_0p1":
+            usable = abundance.masked_fill(~visible_mask, torch.finfo(abundance.dtype).min)
+            # Use a few float32 rounding units at the inclusive abundance boundary.
+            # 对闭合后的 0.1% 边界保留少量浮点舍入容差。
+            cutoff = 1e-3 * (1 - 4 * torch.finfo(abundance.dtype).eps)
+            reference = visible_mask & (usable.softmax(dim=1) >= cutoff)
+            center = abundance.masked_fill(~reference, 0).sum(1, keepdim=True)
+            transformed = abundance - center / reference.sum(1, keepdim=True).clamp_min(1)
         else:
             raise ValueError(f"unsupported abundance input method: {method}")
         return transformed.masked_fill(~visible_mask, 0.0), encoder_padding

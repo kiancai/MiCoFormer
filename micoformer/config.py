@@ -37,7 +37,7 @@ class ModelConfig:
     lora_rank: int = 0
     lora_alpha: float = 128.0
     lora_dropout: float = 0.05
-    abundance_input: Literal["rclr", "fixed_log", "top8"] = "rclr"
+    abundance_input: Literal["rclr", "fixed_log", "top8", "threshold_0p1"] = "rclr"
 
     def for_finetuning(self) -> ModelConfig:
         """Enable the reference adapter on the checkpoint's model structure.

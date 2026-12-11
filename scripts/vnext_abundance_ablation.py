@@ -27,7 +27,7 @@ from micoformer.workflows.pretrain import (
 )
 from micoformer.workflows.validation import _validate_epoch, _weighted_loss
 
-METHODS = ("rclr", "fixed_log", "top8")
+METHODS = ("rclr", "fixed_log", "top8", "threshold_0p1")
 
 
 def build_config(root: Path, method: str, phase: str, epochs: int) -> RunConfig:
@@ -52,7 +52,7 @@ def build_config(root: Path, method: str, phase: str, epochs: int) -> RunConfig:
 
 def check_input_transforms() -> None:
     x = torch.tensor([
-        [0.28, 0.18, 0.12, 0.10, 0.08, 0.07, 0.06, 0.04, 0.03, 0.02, 0.01, .01],
+        [0.28, 0.18, 0.12, 0.10, 0.08, 0.07, 0.06, 0.04, 0.03, 0.02, .0004, .00008],
         [0.20, 0.30, 0.10, 0.30, 0.10, 1, 1, 1, 1, 1, 1, 1],
     ], dtype=torch.float32)
     padding = torch.zeros_like(x, dtype=torch.bool)
@@ -77,7 +77,12 @@ def check_input_transforms() -> None:
                 transformed = torch.log1p(1e4 * a / a.sum())
             else:
                 log = a.log()
-                ref = log.topk(min(8, len(log))).values if method == "top8" else log
+                if method == "top8":
+                    ref = log.topk(min(8, len(log))).values
+                elif method == "threshold_0p1":
+                    ref = log[(a / a.sum()) >= 0.001]
+                else:
+                    ref = log
                 transformed = log - ref.mean()
             out[i, selector] = transformed
         return out
@@ -89,6 +94,10 @@ def check_input_transforms() -> None:
             torch.testing.assert_close(actual, expected(method), atol=2e-6, rtol=0)
             torch.testing.assert_close(actual, change, atol=2e-6, rtol=0)
             torch.testing.assert_close(encoder_padding, padding | query)
+    boundary = torch.tensor([[.001, .499, .5]]).log()
+    empty = torch.zeros_like(boundary, dtype=torch.bool)
+    actual, _ = MiCoFormer._prepare_abundance_input(boundary, empty, empty, empty, "threshold_0p1")
+    torch.testing.assert_close(actual, boundary - boundary.mean())
     print("Input formulas, small supports, Query padding, MLM identity, and hidden-value cancellation passed", flush=True)
 
 
