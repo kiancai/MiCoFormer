@@ -75,12 +75,24 @@ class TrainingData:
             "seed": config.training.seed,
         }
         train_sampler: DistributedSampler[int]
+        batch_options = {}
+        if config.data.batch_annotations is not None:
+            if not config.training.length_bucketing:
+                raise ValueError("the annotated batch policy is applied inside length bucketing")
+            with np.load(config.data.batch_annotations, allow_pickle=False) as annotations:
+                if not np.array_equal(annotations["row_ids"], train_rows):
+                    raise ValueError("batch annotations are not aligned with the training split")
+                batch_options = dict(gold=annotations["gold"], project=annotations["project"],
+                                     homogeneous_share=config.training.gold_homogeneous_share)
+        elif config.training.gold_homogeneous_share:
+            raise ValueError("GOLD homogeneous share requires batch annotations")
         if config.training.length_bucketing:
             train_sampler = LengthBucketSampler(
                 train_dataset,
                 train_dataset.sequence_lengths(),
                 batch_size=config.training.batch_size_per_rank,
                 **sampler_options,
+                **batch_options,
             )
         else:
             train_sampler = DistributedSampler(
@@ -133,6 +145,7 @@ class TrainingData:
                 mlm_mask_probability=config.training.mlm_mask_probability,
                 query_mask_probability=config.training.query_mask_probability,
                 unifrac_incidence=unifrac_assets.incidence if unifrac_assets is not None else None,
+                prefer_batch_negatives=not config.training.global_query_negatives,
             ),
             **common,
         )

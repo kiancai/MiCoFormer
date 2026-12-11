@@ -32,6 +32,7 @@ class PretrainingCollator:
         mlm_mask_probability: float,
         query_mask_probability: float,
         unifrac_incidence: sparse.csr_matrix | None = None,
+        prefer_batch_negatives: bool = True,
     ) -> None:
         # Observed genera use model IDs, with real genera starting at 2.
         # 已观测菌属使用模型编号，真实菌属从 2 开始。
@@ -44,6 +45,7 @@ class PretrainingCollator:
         self.mlm_mask_probability = mlm_mask_probability
         self.query_mask_probability = query_mask_probability
         self.unifrac_incidence = unifrac_incidence
+        self.prefer_batch_negatives = prefer_batch_negatives
 
     def __call__(self, samples: Sequence[dict[str, Any]]) -> dict[str, np.ndarray]:
         # DataLoader supplies a list of variable-length CorpusDataset samples.
@@ -94,6 +96,7 @@ class PretrainingCollator:
             seed=self.seed,
             stream=self.stream,
             epoch=epoch,
+            prefer_batch=self.prefer_batch_negatives,
         )
         # Return inputs and targets; the model applies masking and genus removal.
         # 返回输入与任务标记，实际丰度遮盖和菌属移除由模型执行。
@@ -136,6 +139,15 @@ def batch_to_device(
             batch["edge_mass"], device=device, dtype=torch.float32
         )
     return arguments
+
+
+def update_batch_digest(digest: Any, batch: dict[str, np.ndarray]) -> None:
+    """Bind ordered rows, targets, and both view masks before any input transform."""
+    keys = ("row_ids", "genus_ids", "abundance", "padding_mask", "mlm_mask", "query_mask", "negative_genus_ids")
+    for key in keys:
+        array = np.ascontiguousarray(batch[key])
+        digest.update(np.asarray(array.shape, dtype="<i8").tobytes())
+        digest.update(array)
 
 
 def collate_unmasked(samples: Sequence[dict[str, Any]]) -> dict[str, np.ndarray]:

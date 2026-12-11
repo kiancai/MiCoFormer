@@ -3,6 +3,7 @@
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -10,15 +11,16 @@ from dataclasses import replace
 from pathlib import Path
 from time import perf_counter
 
+import numpy as np
 import torch
 import torch.distributed as dist
 from torch.nn.parallel import DistributedDataParallel as DDP
-from micoformer.config import RunConfig, TrainConfig, REFERENCE_LAMBDAS
+from micoformer.config import DataConfig, RunConfig, TrainConfig, REFERENCE_LAMBDAS
 from micoformer.data.genus import load_genus_data
 from micoformer.data.unifrac import load_unifrac_assets
 from micoformer.models import MiCoFormer
 from micoformer.models.lora import LoRAProjection, add_lora
-from micoformer.data.collate import batch_to_device
+from micoformer.data.collate import batch_to_device, update_batch_digest
 from micoformer.data.loaders import TrainingData
 
 from micoformer.workflows.checkpoints import (
@@ -40,7 +42,7 @@ from .validation import (
 )
 
 
-def validate_preparation(path: Path, corpus: Path, train: Path, val: Path) -> dict:
+def validate_preparation(path: Path, corpus: Path, train: Path, val: Path, negative_pool: Path | None = None) -> dict:
     """Match corpus and splits to their recorded hashes. / 核对语料与划分的记录指纹。"""
     record = json.loads(Path(path).read_text(encoding="utf-8"))
     files = (
@@ -48,11 +50,58 @@ def validate_preparation(path: Path, corpus: Path, train: Path, val: Path) -> di
         (train, record["splits"]["train"]["sha256"]),
         (val, record["splits"]["val"]["sha256"]),
     )
+    if negative_pool is not None:
+        files += ((negative_pool, record["splits"]["pool"]["sha256"]),)
     for file, expected in files:
         if sha256_file(file) != expected:
             raise ValueError(f"SHA256 mismatch: {file}")
     print("Corpus and split SHA256 checks passed.", flush=True)
     return record
+
+
+def load_negative_pool(data: DataConfig, observed: np.ndarray) -> np.ndarray:
+    if data.negative_pool is None:
+        return observed
+    ids = np.load(data.negative_pool, allow_pickle=False)
+    if ids.ndim != 1 or ids.dtype != np.int64 or not len(ids) or not (np.diff(ids) > 0).all():
+        raise ValueError("negative pool must be a nonempty sorted int64 vector")
+    if not np.isin(ids, observed).all():
+        raise ValueError("negative pool contains IDs outside the corpus vocabulary")
+    return ids
+
+
+def fingerprint_initial_model(model: MiCoFormer) -> str:
+    digest = hashlib.sha256()
+    for name, value in model.state_dict().items():
+        digest.update(name.encode())
+        digest.update(value.detach().contiguous().cpu().numpy())
+    return digest.hexdigest()
+
+
+class RowMaskAudit:
+    """Reorder two-view masks by corpus rows before hashing."""
+
+    def __init__(self, rows: np.ndarray, width: int):
+        self.rows = rows
+        self.seen = np.zeros(len(self.rows), dtype=bool)
+        self.bits = np.zeros((len(self.rows), 2, (width + 7) // 8), dtype=np.uint8)
+        if not (np.diff(rows) > 0).all():
+            raise ValueError("mask audit requires ascending unique training rows")
+
+    def update(self, batch: dict) -> None:
+        ids = batch["row_ids"]
+        at = np.searchsorted(self.rows, ids)
+        if at.max() >= len(self.rows) or not np.array_equal(self.rows[at], ids) or self.seen[at].any() or len(np.unique(at)) != len(at):
+            raise ValueError("missing or repeatedly sampled training row")
+        for index, name in enumerate(("mlm_mask", "query_mask")):
+            packed = np.packbits(batch[name], axis=1)
+            self.bits[at, index, :packed.shape[1]] = packed
+        self.seen[at] = True
+
+    def finish(self) -> str:
+        if not self.seen.all():
+            raise ValueError("the batch policy did not cover every training row")
+        return hashlib.sha256(self.bits).hexdigest()
 
 
 def _make_scheduler(
@@ -114,10 +163,14 @@ def _make_optimizer(model: MiCoFormer, config: TrainConfig) -> torch.optim.AdamW
     return torch.optim.AdamW(groups, lr=config.learning_rate, weight_decay=config.weight_decay)
 
 
-def run_training(config: RunConfig, *, resume: Path | None = None) -> Path:
+def run_training(
+    config: RunConfig, *, resume: Path | None = None, audit_batches: bool = False,
+    stop_at: float | None = None, epoch_estimate: float = 0.0, validation_reserve: float = 0.0,
+) -> Path:
     """Train or resume a run and return its completion-record path.
     开始或恢复训练，返回正常完成记录的路径。
     """
+    run_started = perf_counter()
 
     # Require explicit resume before reusing a run with a saved checkpoint.
     # 已有训练 checkpoint 时，必须显式续训。
@@ -132,7 +185,15 @@ def run_training(config: RunConfig, *, resume: Path | None = None) -> Path:
         config.data.corpus,
         config.data.train_rows,
         config.data.val_rows,
+        config.data.negative_pool,
     )
+    if config.data.batch_annotations is not None:
+        annotation_manifest = config.data.batch_annotations.with_name("gold_manifest.json")
+        annotation_info = json.loads(annotation_manifest.read_text())
+        if (sha256_file(config.data.batch_annotations) != annotation_info["sha256"]
+                or preparation["splits"]["train"]["sha256"] != annotation_info["train_sha256"]):
+            raise ValueError("GOLD annotations do not match the frozen training split")
+        preparation["batch_annotations_sha256"] = annotation_info["sha256"]
 
     # GenusData: prior table [8116, D], vocabulary, and observed genus IDs.
     # 菌属数据：先验表 [8116, D]、名称表和已观测菌属编号。
@@ -166,6 +227,10 @@ def run_training(config: RunConfig, *, resume: Path | None = None) -> Path:
     rank, world, _, device = _init_distributed()
 
     try:
+        if (stop_at is not None or audit_batches) and world != 1:
+            raise ValueError("wall-time limits and ordered batch auditing require single-GPU training")
+        if config.training.snapshot_interval < 1:
+            raise ValueError("snapshot interval must be at least one epoch")
         # Initialize identical model weights on all ranks.
         # 各进程使用相同种子建立模型初始权重。
         _seed_all(config.training.seed)
@@ -181,6 +246,7 @@ def run_training(config: RunConfig, *, resume: Path | None = None) -> Path:
             initialize_weights(model, config.initialize_from)
         if config.model.lora_rank > 0:
             add_lora(model, config.model)
+        initial_sha256 = fingerprint_initial_model(model) if audit_batches else None
         model.to(device)
         # Enable any optional head parameters before DDP collects trainable tensors.
         # 在 DDP 收集训练参数前处理预测头开关。
@@ -193,7 +259,7 @@ def run_training(config: RunConfig, *, resume: Path | None = None) -> Path:
         # Build per-rank loaders, samplers, and shared epoch state.
         # 创建各进程的数据读取器、采样器与共享 epoch 状态。
         training_data = TrainingData.from_config(
-            config, rank=rank, world=world, observed=genus_data.observed_genus_ids,
+            config, rank=rank, world=world, observed=load_negative_pool(config.data, genus_data.observed_genus_ids),
             unifrac_assets=unifrac_assets,
         )
 
@@ -267,6 +333,7 @@ def run_training(config: RunConfig, *, resume: Path | None = None) -> Path:
                     "start_epoch": start_epoch,
                     "start_global_step": global_step,
                     "resume": str(resume.resolve()) if resume is not None else None,
+                    "initial_model_sha256": initial_sha256,
                     "world_size": world,
                     "batch_size_per_rank": config.training.batch_size_per_rank,
 
@@ -296,8 +363,12 @@ def run_training(config: RunConfig, *, resume: Path | None = None) -> Path:
 
         final_reason = "MAX_EPOCHS"
         last_completed_epoch = start_epoch
+        discarded_steps = 0
 
         for epoch in range(start_epoch, config.training.max_epochs):
+            if stop_at is not None and perf_counter() + epoch_estimate >= stop_at:
+                final_reason = "TIME_BUDGET"
+                break
             # Enable training behavior and refresh sample order and corruption for this epoch.
             # 启用训练模式，并更新本轮样本顺序和任务扰动。
             ddp.train()
@@ -310,8 +381,17 @@ def run_training(config: RunConfig, *, resume: Path | None = None) -> Path:
             torch.cuda.reset_peak_memory_stats(device)
 
             train_statistics = LossStatistics(device)
+            train_digest = hashlib.sha256() if audit_batches else None
+            mask_audit = RowMaskAudit(training_data.train_rows, config.model.max_seq_len) if config.data.batch_annotations is not None else None
+            start_step = global_step
 
             for batch_index, batch in enumerate(training_data.train_loader):
+                if stop_at is not None and perf_counter() + validation_reserve >= stop_at:
+                    break
+                if train_digest is not None:
+                    update_batch_digest(train_digest, batch)
+                if mask_audit is not None:
+                    mask_audit.update(batch)
                 # Move model inputs to this GPU; each batch performs one optimizer update.
                 # 将模型输入搬到当前 GPU；每批进行一次参数更新。
                 arguments = batch_to_device(batch, device)
@@ -384,6 +464,15 @@ def run_training(config: RunConfig, *, resume: Path | None = None) -> Path:
                         },
                     )
 
+            if stop_at is not None and (
+                global_step - start_step < len(training_data.train_loader)
+                or perf_counter() + validation_reserve >= stop_at
+            ):
+                discarded_steps = global_step - start_step
+                global_step = start_step
+                final_reason = "TIME_BUDGET"
+                break
+
             # Aggregate all ranks; average each loss over its prediction targets.
             # 汇总各进程统计，按各项预测目标数计算损失均值。
             train_statistics.synchronize()
@@ -392,12 +481,15 @@ def run_training(config: RunConfig, *, resume: Path | None = None) -> Path:
             # Validate with fixed corruption and no updates; also monitor unmasked representations.
             # 使用固定扰动验证，不更新参数；同时监测无遮盖表征。
             training_data.reset_validation()
+            validation_digest = hashlib.sha256() if audit_batches else None
             validation = _validate_epoch(
                 ddp,
                 training_data.val_loader,
                 lambdas=lambdas,
                 rank=rank,
                 device=device,
+                unmasked_diagnostics=config.training.validation_unmasked_diagnostics,
+                batch_digest=validation_digest,
             )
 
             # Report the largest peak reserved memory across GPUs, in GiB.
@@ -411,6 +503,8 @@ def run_training(config: RunConfig, *, resume: Path | None = None) -> Path:
             # Select the best checkpoint by weighted validation loss; lower is better.
             # 按加权验证损失选择最佳 checkpoint；越低越好。
             score = float(validation["loss"]["weighted_total"])
+            if not math.isfinite(score):
+                raise RuntimeError(f"non-finite validation loss at epoch={epoch}")
 
             is_absolute_best = score < best_score
             if is_absolute_best:
@@ -448,6 +542,12 @@ def run_training(config: RunConfig, *, resume: Path | None = None) -> Path:
                 "meaningful_anchor": meaningful_anchor,
                 "stale_epochs": stale_epochs,
             }
+            if audit_batches:
+                epoch_record["train_batch_sha256"] = train_digest.hexdigest()
+                epoch_record["validation_batch_sha256"] = validation_digest.hexdigest()
+            if mask_audit is not None:
+                epoch_record["row_mask_sha256"] = mask_audit.finish()
+                epoch_record["batch_composition"] = training_data.train_sampler.batch_statistics
             if rank == 0:
                 append_jsonl(epoch_path, epoch_record)
                 print(json.dumps(epoch_record, sort_keys=True), flush=True)
@@ -481,6 +581,9 @@ def run_training(config: RunConfig, *, resume: Path | None = None) -> Path:
                     },
                 )
 
+            if stop_at is not None:
+                epoch_estimate = max(epoch_estimate, (perf_counter() - epoch_started) * 1.08)
+
             # Stop only after the minimum epoch count and the patience limit are both reached.
             # 同时达到最少训练轮数和等待上限时，才提前结束。
             if (
@@ -498,6 +601,8 @@ def run_training(config: RunConfig, *, resume: Path | None = None) -> Path:
             "reason": final_reason,
             "last_completed_epoch": last_completed_epoch,
             "global_step": global_step,
+            "discarded_steps": discarded_steps,
+            "wall_seconds": perf_counter() - run_started,
             "best_score": best_score,
             "meaningful_anchor": meaningful_anchor,
             "stale_epochs": stale_epochs,
