@@ -16,11 +16,14 @@ class LearnedTokenStem(nn.Module):
         super().__init__()
         # Genus table [vocab_size, D]: IDs [B, L] -> vectors [B, L, D].
         # 菌属向量表 [8116, D]：编号 [B, L] 查表得到向量 [B, L, D]。
-        self.genus_embedding = nn.Embedding(
-            config.vocab_size,
-            config.d_model,
-            padding_idx=PAD_TOKEN_ID,
-        )
+        if config.match_fixed_initialization:
+            # Preserve the backbone's initialization stream in the paired ablation.
+            generator = torch.Generator().manual_seed((torch.initial_seed() + 45_019) % 2**64)
+            table = torch.randn((config.vocab_size, config.d_model), generator=generator)
+            table[PAD_TOKEN_ID].zero_()
+            self.genus_embedding = nn.Embedding.from_pretrained(table, freeze=False, padding_idx=PAD_TOKEN_ID)
+        else:
+            self.genus_embedding = nn.Embedding(config.vocab_size, config.d_model, padding_idx=PAD_TOKEN_ID)
         # Abundance MLP: 1 -> H -> D (default 1 -> 64 -> 768), with GELU and LayerNorm.
         # 丰度编码：[B, L, 1] -> [B, L, 64] -> [B, L, D]，经非线性与归一化处理。
         self.abundance_mlp = nn.Sequential(

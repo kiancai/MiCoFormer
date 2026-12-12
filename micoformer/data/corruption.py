@@ -97,6 +97,7 @@ def deterministic_negative_ids(
     seed: int,
     stream: int,
     epoch: int,
+    prefer_batch: bool = True,
 ) -> np.ndarray:
     """Sample one absent genus per Query target. / 为每个 Query 目标抽取一个样本中未出现的菌属。"""
     # genus_ids/query_mask: [B, L]; row_ids: [B].
@@ -110,7 +111,7 @@ def deterministic_negative_ids(
     result = np.zeros_like(genus)
     # Convert full, untruncated corpus column IDs to model IDs by adding 2.
     # 截取前的完整语料列号加 2，转换为模型编号。
-    batch_pools = [np.asarray(support, dtype=np.int64) + 2 for support in full_supports]
+    batch_pools = [np.asarray(support, dtype=np.int64) + 2 for support in full_supports] if prefer_batch else []
     for sample_index, (support, row_id) in enumerate(zip(full_supports, rows.tolist())):
         support_array = np.asarray(support, dtype=np.int64) + 2
         # Prefer genera from other samples, excluding this sample's full support.

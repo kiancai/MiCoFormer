@@ -23,6 +23,7 @@ REFERENCE_LAMBDAS = {
 @dataclass(frozen=True)
 class ModelConfig:
     identity_type: Literal["fixed", "learned"] = "fixed"
+    match_fixed_initialization: bool = False
     vocab_size: int = field(default=8116, init=False)
     d_model: int = field(default=768, init=False)
     abundance_hidden_dim: int = 64
@@ -37,6 +38,7 @@ class ModelConfig:
     lora_rank: int = 0
     lora_alpha: float = 128.0
     lora_dropout: float = 0.05
+    abundance_input: Literal["rclr", "fixed_log", "top8", "threshold_0p1"] = "rclr"
 
     def for_finetuning(self) -> ModelConfig:
         """Enable the reference adapter on the checkpoint's model structure.
@@ -100,6 +102,11 @@ class TrainConfig:
     minimum_lr: float = 1e-6
     early_stopping_patience: int | None = 5
     relative_min_improvement: float = 0.001
+    snapshot_interval: int = 5
+    validation_unmasked_diagnostics: bool = True
+    loss_reference: Literal["fixed", "learned"] | None = None
+    gold_homogeneous_share: float = 0.0
+    global_query_negatives: bool = False
 
     @classmethod
     def for_finetuning(cls) -> TrainConfig:
@@ -121,6 +128,8 @@ class DataConfig:
     train_rows: Path
     val_rows: Path
     preparation_manifest: Path
+    negative_pool: Path | None = None
+    batch_annotations: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -143,6 +152,8 @@ class RunConfig:
                 train_rows=Path(self.data.train_rows).resolve(),
                 val_rows=Path(self.data.val_rows).resolve(),
                 preparation_manifest=Path(self.data.preparation_manifest).resolve(),
+                negative_pool=Path(self.data.negative_pool).resolve() if self.data.negative_pool is not None else None,
+                batch_annotations=Path(self.data.batch_annotations).resolve() if self.data.batch_annotations is not None else None,
             ),
             output_root=Path(self.output_root).resolve(),
             initialize_from=Path(self.initialize_from).resolve() if self.initialize_from is not None else None,
@@ -155,4 +166,8 @@ class RunConfig:
         value["initialize_from"] = str(self.initialize_from) if self.initialize_from is not None else None
         for key in ("corpus", "train_rows", "val_rows", "preparation_manifest"):
             value["data"][key] = str(value["data"][key])
+        if self.data.negative_pool is not None:
+            value["data"]["negative_pool"] = str(self.data.negative_pool)
+        if self.data.batch_annotations is not None:
+            value["data"]["batch_annotations"] = str(self.data.batch_annotations)
         return value
