@@ -110,26 +110,22 @@ def deterministic_negative_ids(
     result = np.zeros_like(genus)
     # Convert full, untruncated corpus column IDs to model IDs by adding 2.
     # 截取前的完整语料列号加 2，转换为模型编号。
-    batch_pools = [np.asarray(support, dtype=np.int64) + 2 for support in full_supports]
-    for sample_index, (support, row_id) in enumerate(zip(full_supports, rows.tolist())):
-        support_array = np.asarray(support, dtype=np.int64) + 2
-        # Prefer genera from other samples, excluding this sample's full support.
-        # 优先使用同批其他样本的菌属，排除本样本截取前的全部真实菌属。
-        other = [pool for index, pool in enumerate(batch_pools) if index != sample_index]
-        primary = (
-            np.unique(np.concatenate(other)) if other else np.empty(0, dtype=np.int64)
-        )
-        primary = primary[~np.isin(primary, support_array)]
-        # The fallback pool uses all observed genera, with the same exclusion.
-        # 后备池使用语料中全部已观测菌属，同样排除本样本的真实菌属。
-        fallback = observed[~np.isin(observed, support_array)]
+    supports = [np.asarray(support, dtype=np.int64) + 2 for support in full_supports]
+    if not supports:
+        return result
+    # Subtracting this row's full support also removes its unique contributions.
+    # 全批只求一次有序并集。扣除自身完整集合后，候选及顺序与逐行合并其余样本一致。
+    batch_pool = np.unique(np.concatenate(supports))
+    for sample_index, (support_array, row_id) in enumerate(zip(supports, rows.tolist())):
+        pool = batch_pool[~np.isin(batch_pool, support_array)]
         positions = np.flatnonzero(query[sample_index])
         rng = _row_rng(seed, stream, epoch, int(row_id), 0x4E4547)
         # Switch pools when needed; sample one distinct negative per target.
         # 同批候选不足时切换至后备池；每个目标配一个负例，样本内不重复。
         # Results also depend on batch membership through the candidate pool.
         # 候选池受 batch 成员影响，因此负例也可能随组批变化。
-        pool = primary if primary.size >= positions.size else fallback
+        if pool.size < positions.size:
+            pool = observed[~np.isin(observed, support_array)]
         chosen = rng.choice(pool, size=positions.size, replace=False)
         result[sample_index, positions] = chosen
     return result

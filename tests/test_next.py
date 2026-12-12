@@ -4,6 +4,7 @@ import numpy as np
 import torch
 from scipy.sparse import csr_matrix
 
+from micoformer.data.corruption import deterministic_negative_ids
 from micoformer.next.batches import plan
 from micoformer.next.data import sample_from_row
 from micoformer.next.model import PMA, fixed_log, row_mean
@@ -11,6 +12,23 @@ from micoformer.next.training import adamw, learning_rate
 
 
 class NextTests(unittest.TestCase):
+    def test_batch_union_and_fallback(self):
+        # IDs 0/1 保留。前两行共有属 2，未截断的属 4 同样要从行 0 排除。
+        ids = np.array([[2, 3], [2, 5]])
+        mask = np.array([[True, False], [True, True]])
+        support = [np.array([0, 1, 2]), np.array([0, 3])]
+        observed = np.arange(2, 8)
+        rows = np.array([17, 29])
+        settings = dict(seed=42, stream=1, epoch=0)
+        neg = deterministic_negative_ids(ids, mask, support, observed, rows, **settings)
+        np.testing.assert_array_equal(neg[0], [5, 0])
+        self.assertEqual(set(neg[1]), {3, 4})
+        # 单行尾批必须回退到训练词表，仍排除自身完整支持集。
+        neg = deterministic_negative_ids(ids[:1], mask[:1], support[:1],
+                                         observed, rows[:1], **settings)
+        self.assertIn(neg[0, 0], {5, 6, 7})
+        self.assertEqual(neg[0, 1], 0)
+
     def test_closure(self):
         x = torch.tensor([[1., 2., 7., 500.]])
         hide = torch.tensor([[False, False, True, True]])

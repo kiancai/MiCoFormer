@@ -64,22 +64,26 @@ class MiCoFormerNEXT(MiCoFormer):
         target = fixed_log(abundance, padding_mask)
         result = {}
         if view != "query":
+            # Resolve variable-length indices before queuing the encoder on GPU 0.
+            # 提前取出行列索引，避免另一张卡的前向提交等待 MLM 编码结束。
+            mlm_idx = torch.where(mlm_mask)
             tokens = self._tokens(genus_ids, abundance, padding_mask, mlm_mask)
-            pred = self.mlm_head(tokens[mlm_mask]).float()
-            labels = target[mlm_mask]
+            pred = self.mlm_head(tokens[mlm_idx]).float()
+            labels = target[mlm_idx]
             loss = F.smooth_l1_loss(pred, labels)
             result["mlm"] = LossResult(loss, labels.numel(), {})
         if view != "mlm":
+            query_idx = torch.where(query_mask)
+            rows = query_idx[0]
             excluded = padding_mask | query_mask
             tokens = self._tokens(genus_ids, abundance, excluded)
             sample = self.pma(tokens, excluded)
-            rows = torch.where(query_mask)[0]
             counts = query_mask.sum(1)
-            pos = self.prior_table[genus_ids[query_mask]]
-            neg = self.prior_table[negative_genus_ids[query_mask]]
+            pos = self.prior_table[genus_ids[query_idx]]
+            neg = self.prior_table[negative_genus_ids[query_idx]]
             yes, pred = self.query_head(sample[rows], pos)
             no, _ = self.query_head(sample[rows], neg)
-            err = F.smooth_l1_loss(pred.float(), target[query_mask], reduction="none")
+            err = F.smooth_l1_loss(pred.float(), target[query_idx], reduction="none")
             bce = (F.softplus(-yes.float()) + F.softplus(no.float())) * 0.5
             for key, values, mult in (("continuous", err, 1), ("presence", bce, 2)):
                 result[key] = LossResult(row_mean(values, rows, counts), len(counts), {
