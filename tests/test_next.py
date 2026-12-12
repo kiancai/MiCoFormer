@@ -29,6 +29,32 @@ class NextTests(unittest.TestCase):
         self.assertIn(neg[0, 0], {5, 6, 7})
         self.assertEqual(neg[0, 1], 0)
 
+    def test_pma_visible_priors(self):
+        raw = torch.tensor([[1., 9999., 7., 0.], [1., 0., 0., 0.]])
+        excluded = torch.tensor([[False, False, True, True], [False, True, True, True]])
+        tokens = torch.randn(2, 4, 8)
+        base = PMA(8, 2, 12)
+        self.assertTrue(torch.equal(base(tokens, excluded), base(tokens, excluded, raw)))
+        for kind in ("fixed", "detect"):
+            pma = PMA(8, 2, 12, prior=kind)
+            pma.load_state_dict(base.state_dict(), strict=True)
+            with self.assertRaises(ValueError):
+                pma(tokens, excluded)
+            mask = pma.attention_mask(excluded, raw)
+            p = torch.tensor([0.0001, 0.9999], dtype=torch.float64)
+            weights = torch.log1p(10000 * p) if kind == "fixed" else 1 - (1 - p) ** 3000
+            torch.testing.assert_close(mask[0, :2].exp(), weights.float())
+            self.assertTrue(torch.isneginf(mask[excluded]).all())
+            self.assertTrue(torch.isfinite(mask[~excluded]).all())
+            result = pma(tokens, excluded, raw)
+            torch.testing.assert_close(result, base(tokens, mask))
+            torch.testing.assert_close(result, pma(tokens, excluded, raw.masked_fill(excluded, 9e6)))
+            torch.testing.assert_close(result, pma(tokens, excluded, raw * 3))
+            result.square().mean().backward()
+            self.assertTrue(all(torch.isfinite(x.grad).all() for x in pma.parameters()))
+        with self.assertRaises(ValueError):
+            PMA(8, 2, 12, prior="bad")
+
     def test_closure(self):
         x = torch.tensor([[1., 2., 7., 500.]])
         hide = torch.tensor([[False, False, True, True]])
