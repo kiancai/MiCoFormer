@@ -199,9 +199,9 @@ def run_training(
     # 菌属数据：先验表 [8116, D]、名称表和已观测菌属编号。
     genus_data = load_genus_data(config.data.corpus)
 
-    # Use the fixed loss coefficients for the selected identity type.
-    # 使用所选身份输入模式对应的固定损失系数。
-    lambdas = dict(REFERENCE_LAMBDAS[t.loss_reference or config.model.identity_type])
+    # By default, use the loss weights for the selected identity type.
+    # 默认使用所选身份输入模式对应的损失权重。
+    lambdas = dict(REFERENCE_LAMBDAS[config.training.loss_reference or config.model.identity_type])
     unifrac_assets = None
     model_options = {}
     objective_notes = {}
