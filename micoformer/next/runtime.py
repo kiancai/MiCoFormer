@@ -1,7 +1,10 @@
 """MiCoFormer-NEXT-Genus-192 双视图训练、固定验证与样本导出。"""
+from functools import partial
 import hashlib
 import math
+from pathlib import Path
 import random
+import tempfile
 
 import h5py
 import numpy as np
@@ -46,6 +49,20 @@ def build_model(meta, prior="fixed"):
                           unifrac_lengths=torch.from_numpy(meta["branch"]))
 
 
+def _init_shared_worker(worker_id):
+    # Python 3.11 的 AF_UNIX 地址长度有限。只在 worker 内缩短同一临时目录的写法。
+    tmp = Path(tempfile.gettempdir())
+    if tmp.is_relative_to(Path.cwd()):
+        tempfile.tempdir = str(tmp.relative_to(Path.cwd()))
+
+
+def _collate_shared(build, samples):
+    batch = build(samples)
+    # 仅树枝质量矩阵通过 PyTorch 的 CPU 共享内存队列传递。
+    batch["edge_mass"] = torch.from_numpy(batch["edge_mass"])
+    return batch
+
+
 class BatchSource:
     """训练、校准只读 train。评估使用独立固定随机流。"""
 
@@ -73,11 +90,17 @@ class BatchSource:
     def _load(self, groups, split, epoch):
         groups = [row[row >= 0] for row in groups]
         build = collator(self.observed, self.tree, stream=STREAMS[split], epoch=epoch)
-        # 恢复时重建迭代器不消耗全局 dropout RNG。
-        loader = DataLoader(self.dataset, batch_sampler=groups, collate_fn=build,
-                            num_workers=2, multiprocessing_context="fork",
-                            generator=torch.Generator().manual_seed(42))
+        shared = split == "train"
+        # 恢复时重建迭代器不消耗全局 dropout RNG。共享传递故障时限制取批等待。
+        loader = DataLoader(
+            self.dataset, batch_sampler=groups, num_workers=2, multiprocessing_context="fork",
+            collate_fn=partial(_collate_shared, build) if shared else build,
+            worker_init_fn=_init_shared_worker if shared else None,
+            timeout=30 if shared else 0, generator=torch.Generator().manual_seed(42),
+        )
         for rows, batch in zip(groups, loader, strict=True):
+            if shared:
+                batch["edge_mass"] = batch["edge_mass"].numpy()
             if (not np.array_equal(rows, batch["row_ids"])
                     or int(batch["corruption_epoch"]) != epoch):
                 raise RuntimeError("batch or mask clock mismatch")

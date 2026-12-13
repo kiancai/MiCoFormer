@@ -2,6 +2,8 @@
 
 此分支在 e76f83b 的双视图训练入口上使用 V4.5.1 三分区、固定 B10R35 索引。训练全局 192，每张卡处理同一批的一个视图。Top512、fixed_log 输入与目标、MLM 20%、Query 10%、固定先验、标准 Encoder 和 fixed_log PMA 保持不变。模型导出仍使用 `micoformer.next.runtime.load_encoder` 与 `export_batch`。
 
+训练及标定时，两个 DataLoader worker 仅将 UniFrac 的 `edge_mass` 作为 CPU Tensor 通过共享内存传递。主进程还原 NumPy 视图，保留既有模型输入、顺序和掩码。验证与最终测试仍走原加载方式。训练取批超时为 30 秒。启动前检查 `/dev/shm` 可用空间。在 Python 3.11 运行目录下创建短临时子目录（如 `runs/cache`）并将 `TMPDIR` 指向其绝对路径，worker 内对同一目录使用相对路径以避免 Unix socket 路径过长。
+
 ## 输入准备（CPU）
 
 在仓库根运行以下命令。环境变量 `SELECTION` 指向已经验收的 192 选样结果目录，含 SELECTION.json、CANDIDATE.json 和二者引用的数据。`BASE` 只需要原先已验收的 V4.5.1 meta.npz 与 representatives.h5。`INPUTS` 是要新建的独立目录。

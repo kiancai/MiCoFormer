@@ -6,12 +6,35 @@ from scipy.sparse import csr_matrix
 
 from micoformer.data.corruption import deterministic_negative_ids
 from micoformer.next.batches import plan
-from micoformer.next.data import sample_from_row
+from micoformer.next.data import collator, sample_from_row
+from micoformer.next.inputs192 import STREAMS, fingerprint
+from micoformer.next.runtime import BatchSource
 from micoformer.next.model import PMA, fixed_log, row_mean
 from micoformer.next.training import adamw, learning_rate
 
 
 class NextTests(unittest.TestCase):
+    def test_shared_edge_mass_round_trip(self):
+        source = BatchSource.__new__(BatchSource)
+        source.observed = np.arange(2, 10)
+        source.tree = csr_matrix(np.eye(8))
+        row = csr_matrix([[1., 3., 4., 0., 2., 0., 0., 0.]])
+        source.dataset = [sample_from_row(row, i) for i in range(3)]
+        groups = np.array([[2, 0], [1, -1]])
+        for split, epoch in (("train", 5), ("valid", 0)):
+            build = collator(source.observed, source.tree, stream=STREAMS[split], epoch=epoch)
+            rng = torch.get_rng_state()
+            batches = list(source._load(groups, split, epoch))
+            self.assertTrue(torch.equal(rng, torch.get_rng_state()))
+            for group, batch in zip(groups, batches, strict=True):
+                expected = build([source.dataset[i] for i in group if i >= 0])
+                self.assertEqual(fingerprint(batch), fingerprint(expected))
+                mass = batch["edge_mass"]
+                self.assertIsInstance(mass, np.ndarray)
+                self.assertEqual(mass.dtype, np.float32)
+                self.assertEqual(isinstance(mass.base, torch.Tensor) and mass.base.is_shared(),
+                                 split == "train")
+
     def test_batch_union_and_fallback(self):
         # IDs 0/1 保留。前两行共有属 2，未截断的属 4 同样要从行 0 排除。
         ids = np.array([[2, 3], [2, 5]])
