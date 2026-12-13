@@ -21,7 +21,7 @@ def row_mean(values, rows, counts):
 
 
 class PMA(nn.Module):
-    def __init__(self, width=768, heads=16, hidden=2048, *, prior="base"):
+    def __init__(self, width=768, heads=16, hidden=2048, *, prior="fixed"):
         super().__init__()
         if prior not in ("base", "fixed", "detect"):
             raise ValueError(f"unknown PMA prior: {prior}")
@@ -57,7 +57,7 @@ class PMA(nn.Module):
 class MiCoFormerNEXT(MiCoFormer):
     """固定先验。使用 next.data 的原始丰度，历史数据加载器默认的 rCLR 不兼容。"""
 
-    def __init__(self, prior_table, config=None, *, unifrac_lengths=None, pma_prior="base"):
+    def __init__(self, prior_table, config=None, *, unifrac_lengths=None, pma_prior="fixed"):
         config = config or ModelConfig()
         if config.identity_type != "fixed" or config.lora_rank:
             raise ValueError("NEXT pretraining requires fixed priors and a full encoder")

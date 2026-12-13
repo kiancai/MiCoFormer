@@ -33,7 +33,7 @@ class NextTests(unittest.TestCase):
         raw = torch.tensor([[1., 9999., 7., 0.], [1., 0., 0., 0.]])
         excluded = torch.tensor([[False, False, True, True], [False, True, True, True]])
         tokens = torch.randn(2, 4, 8)
-        base = PMA(8, 2, 12)
+        base = PMA(8, 2, 12, prior="base")
         self.assertTrue(torch.equal(base(tokens, excluded), base(tokens, excluded, raw)))
         for kind in ("fixed", "detect"):
             pma = PMA(8, 2, 12, prior=kind)
@@ -71,7 +71,7 @@ class NextTests(unittest.TestCase):
         np.testing.assert_array_equal(r['genus_ids'], np.arange(2, 514))
 
     def test_pool(self):
-        p = PMA(16, 4, 32).eval()
+        p = PMA(16, 4, 32, prior="base").eval()
         x = torch.randn(3, 5, 16)
         mask = torch.tensor([[False, True, False, False, True]] * 3)
         a = p(x, mask)
