@@ -58,6 +58,7 @@ def main():
     import json
     from pathlib import Path
 
+    import torch
     from micoformer.data.collate import batch_to_device
     from .inputs192 import Inputs, PROBES, calibration_binding, fingerprint, probe_identity
     from .runtime import BatchSource, build_model, preflight, seed_all
