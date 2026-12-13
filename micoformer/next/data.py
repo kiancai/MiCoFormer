@@ -33,11 +33,11 @@ class NextDataset(CorpusDataset):
         return sample_from_row(self._data()[i:i+1, :], i)
 
 
-def collator(observed, incidence, *, epoch=0, validation=False, seed=42):
+def collator(observed, incidence, *, epoch=0, stream=1, seed=42):
     return PretrainingCollator(
         observed_genus_ids=observed,
-        seed=seed, stream=2 if validation else 1,
-        shared_epoch=SimpleNamespace(value=0 if validation else epoch),
+        seed=seed, stream=stream,
+        shared_epoch=SimpleNamespace(value=epoch),
         mlm_mask_probability=0.20, query_mask_probability=0.10,
         unifrac_incidence=incidence,
     )

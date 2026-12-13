@@ -1,4 +1,4 @@
-"""GenusNEXT 训练入口。仅在显式指定终止步时推进。"""
+"""MiCoFormer-NEXT-Genus-192 双卡训练入口。仅在显式指定终止步时推进。"""
 import argparse
 import fcntl
 import json
@@ -6,7 +6,7 @@ from pathlib import Path
 import re
 
 from .delivery import Checkpoints, Receiver, write_json
-from .runtime import Runtime, fingerprint, sha256
+from .inputs192 import DECAY_EPOCHS, MAIN_EPOCHS, STEPS, fingerprint, sha256
 
 
 def log(**event):
@@ -17,7 +17,7 @@ def advance(runtime, store, stop, *, trace=False):
     """推进到绝对步 stop，每轮和本次终点均保存，完整轮做固定验证。"""
     origin = runtime.branch
     n = runtime.steps
-    limit = 200 * n if origin is None else origin + 20 * n
+    limit = MAIN_EPOCHS * n if origin is None else origin + DECAY_EPOCHS * n
     if not runtime.step < stop <= limit:
         raise ValueError("invalid absolute stop step")
     while runtime.step < stop:
@@ -40,6 +40,8 @@ def advance(runtime, store, stop, *, trace=False):
 
 
 def main():
+    from .runtime import Runtime
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--inputs", type=Path, required=True)
     parser.add_argument("--run", type=Path, required=True)
@@ -55,9 +57,15 @@ def main():
     args = parser.parse_args()
     if not re.fullmatch("[0-9a-f]{40}", args.revision):
         parser.error("full source SHA required")
+    if args.until_step <= 0 or (args.new and args.until_step > MAIN_EPOCHS * STEPS):
+        parser.error("invalid stop for 192 training")
     source = args.fork or args.restore
     if source and (not args.sha256 or sha256(source) != args.sha256):
         parser.error("invalid checkpoint digest")
+    if args.sha256 and not source:
+        parser.error("checkpoint digest requires --fork or --restore")
+    if not (args.inputs / "calibration.json").is_file():
+        parser.error("run micoformer.next.calibration on 192 training batches first")
     receiver = Receiver(args.target)
     if not args.resume:
         args.run.mkdir(parents=True, exist_ok=False)

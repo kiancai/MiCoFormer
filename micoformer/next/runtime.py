@@ -1,8 +1,6 @@
-"""V4.5.1 GenusNEXT 双视图训练、固定验证与样本导出。"""
+"""MiCoFormer-NEXT-Genus-192 双视图训练、固定验证与样本导出。"""
 import hashlib
-import json
 import math
-from pathlib import Path
 import random
 
 import h5py
@@ -13,25 +11,12 @@ from torch.utils.data import DataLoader
 
 from micoformer.data.collate import batch_to_device
 from . import training
-from .batches import plan
+from .inputs192 import (
+    BATCH_SIZE, COUNTS, DECAY_EPOCHS, EVAL_SIZE, EXPECTED, Inputs, MAIN_EPOCHS,
+    MODEL, STEPS, STREAMS, fingerprint, read_calibration, sha256,
+)
 from .data import NextDataset, collator
 from .model import MiCoFormerNEXT
-
-
-def sha256(path):
-    h = hashlib.sha256()
-    with Path(path).open("rb") as f:
-        for block in iter(lambda: f.read(4 << 20), b""):
-            h.update(block)
-    return h.hexdigest()
-
-
-def fingerprint(batch):
-    h = hashlib.sha256()
-    for key in sorted(batch):
-        h.update(key.encode())
-        h.update(np.ascontiguousarray(batch[key]).tobytes())
-    return h.hexdigest()
 
 
 def preflight():
@@ -54,16 +39,6 @@ def seed_all():
     torch.cuda.manual_seed_all(42)
 
 
-def verified_assets(folder):
-    expected = json.loads((folder / "assets.json").read_text())
-    if set(expected) != {"meta.npz", "representatives.h5", "calibration.json"}:
-        raise ValueError("incomplete V4.5.1 inputs")
-    for name, digest in expected.items():
-        if sha256(folder / name) != digest:
-            raise ValueError(f"input mismatch: {name}")
-    return expected
-
-
 def build_model(meta, prior="fixed"):
     table = torch.zeros((8116, 768))
     table[2:] = torch.from_numpy(meta["prior"])
@@ -71,35 +46,13 @@ def build_model(meta, prior="fixed"):
                           unifrac_lengths=torch.from_numpy(meta["branch"]))
 
 
-class Runtime:
-    """step 是已完成的更新数。所有分支保留主干的绝对数据时钟。"""
+class BatchSource:
+    """训练、校准只读 train。评估使用独立固定随机流。"""
 
-    def __init__(self, folder, revision):
-        preflight()
-        folder = Path(folder)
-        assets = verified_assets(folder)
-        self.contract = dict(version="V4.5.1", assets=assets, source=revision, seed=42,
-                             pma_prior="fixed", batch_size=160, main_epochs=200,
-                             decay_epochs=20, mlm=0.20, query=0.10, top_k=512)
-        self.weights = json.loads((folder / "calibration.json").read_text())["weights"]
-        if set(self.weights) != {"mlm", "continuous", "presence", "unifrac"} or not all(
-                math.isfinite(v) and v > 0 for v in self.weights.values()):
-            raise ValueError("invalid objective weights")
-        with np.load(folder / "meta.npz") as data:
-            m = {key: data[key] for key in data.files}
-        self.valid = m["valid"]
-        ids = np.sort(m["train"][m["train"] >= 0])
-        valid_ids = self.valid[self.valid >= 0]
-        if (len(ids) != 1606128 or len(valid_ids) != 32810
-                or not np.array_equal(np.sort(np.concatenate((ids, valid_ids))), m["rows"])
-                or not np.all(np.diff(m["rows"]) > 0)):
-            raise ValueError("unexpected split or duplicated rows")
-        ix = np.searchsorted(m["rows"], ids)
-        self.metadata = (ids, m["lengths"][ix], m["gold"][ix])
-        self.steps = len(m["train"])
-        if self.steps != 10039 or not np.array_equal(plan(*self.metadata)[0], m["train"]):
-            raise ValueError("different GOLD batch schedule")
-        corpus = folder / "representatives.h5"
+    def __init__(self, inputs):
+        self.inputs = inputs
+        m = inputs.meta
+        corpus = inputs.folder / "representatives.h5"
         with h5py.File(corpus, "r") as f:
             n, width = f["X"].attrs["shape"]
         if width != 8114 or m["rows"][-1] >= n or m["rows"][0] < 0:
@@ -107,8 +60,46 @@ class Runtime:
         self.dataset = NextDataset(corpus, np.arange(n), resident=True)
         self.tree = csr_matrix((m["tx"], m["ti"], m["tp"]), shape=(width, len(m["branch"])))
         self.observed = m["observed"]
+
+    def training(self, step, count=None):
+        epoch, groups = self.inputs.train(step, count)
+        return self._load(groups, "train", epoch)
+
+    def evaluation(self, split):
+        if split not in ("valid", "test"):
+            raise ValueError("invalid evaluation split")
+        return self._load(self.inputs.meta[split], split, 0)
+
+    def _load(self, groups, split, epoch):
+        groups = [row[row >= 0] for row in groups]
+        build = collator(self.observed, self.tree, stream=STREAMS[split], epoch=epoch)
+        # 恢复时重建迭代器不消耗全局 dropout RNG。
+        loader = DataLoader(self.dataset, batch_sampler=groups, collate_fn=build,
+                            num_workers=2, multiprocessing_context="fork",
+                            generator=torch.Generator().manual_seed(42))
+        for rows, batch in zip(groups, loader, strict=True):
+            if (not np.array_equal(rows, batch["row_ids"])
+                    or int(batch["corruption_epoch"]) != epoch):
+                raise RuntimeError("batch or mask clock mismatch")
+            yield batch
+
+
+class Runtime:
+    """主干与显式降温分支共享绝对数据时钟，模型从同一套参数复制两个视图。"""
+
+    def __init__(self, folder, revision):
+        preflight()
+        inputs = Inputs(folder)
+        self.weights, digest = read_calibration(inputs.folder / "calibration.json", revision, inputs)
+        self.contract = dict(version="V4.5.1", model=MODEL, source=revision, seed=42,
+                             assets=EXPECTED, calibration=digest, strategy="B10R35",
+                             pma_prior="fixed", batch_size=BATCH_SIZE, eval_size=EVAL_SIZE,
+                             steps_per_epoch=STEPS, streams=STREAMS, main_epochs=MAIN_EPOCHS,
+                             decay_epochs=DECAY_EPOCHS, mlm=0.20, query=0.10, top_k=512)
+        self.steps = STEPS
+        self.source = BatchSource(inputs)
         seed_all()
-        self.model = build_model(m).cuda()
+        self.model = build_model(inputs.meta).cuda()
         self.opt = training.adamw(self.model)
         self.step = 0
         self.branch = None
@@ -128,23 +119,8 @@ class Runtime:
         training.save(path, self.model, self.opt, contract=self.contract, step=self.step,
                       weights=self.weights, branch_start=self.branch)
 
-    def batches(self, *, validation=False, count=None):
-        epoch, offset = divmod(self.step, self.steps)
-        if validation:
-            groups = self.valid
-        else:
-            groups = plan(*self.metadata, epoch=epoch)[0][offset:]
-        groups = [row[row >= 0] for row in groups[:count]]
-        build = collator(self.observed, self.tree, validation=validation, epoch=epoch)
-        # 独立生成器防止重建 DataLoader 推进 dropout RNG。
-        loader = DataLoader(self.dataset, batch_sampler=groups, collate_fn=build,
-                            num_workers=2, multiprocessing_context="fork",
-                            generator=torch.Generator().manual_seed(42))
-        for rows, batch in zip(groups, loader, strict=True):
-            if (not np.array_equal(rows, batch["row_ids"])
-                    or int(batch["corruption_epoch"]) != (0 if validation else epoch)):
-                raise RuntimeError("batch or mask clock mismatch")
-            yield batch
+    def batches(self, *, count=None):
+        return self.source.training(self.step, count)
 
     def update(self, batch):
         out = training.update(self.model, self.opt, batch_to_device(batch, torch.device("cuda:0")),
@@ -153,14 +129,17 @@ class Runtime:
         self.step += 1
         return out
 
-    @torch.no_grad()
     def validate(self):
+        return self.evaluate("valid")
+
+    @torch.no_grad()
+    def evaluate(self, split):
         self.model.eval()
         counts = dict.fromkeys(self.weights, 0)
         sums = dict.fromkeys(self.weights, 0.)
         digest = hashlib.sha256()
         kl = 0.
-        for batch in self.batches(validation=True):
+        for batch in self.source.evaluation(split):
             digest.update(fingerprint(batch).encode())
             gpu = batch_to_device(batch, torch.device("cuda:0"))
             losses = training.objectives(self.model, gpu, parallel=True)
@@ -171,9 +150,9 @@ class Runtime:
             kl += u.diagnostics["kl"].item() * u.count
         means = {k: v / counts[k] for k, v in sums.items()}
         means["unifrac_kl"] = kl / counts["unifrac"]
-        if not all(map(math.isfinite, means.values())) or counts["continuous"] != 32810:
-            raise RuntimeError("invalid validation")
-        return dict(metrics=means, counts=counts, batch_sha=digest.hexdigest())
+        if not all(map(math.isfinite, means.values())) or counts["continuous"] != COUNTS[split]:
+            raise RuntimeError(f"invalid {split} results")
+        return dict(split=split, metrics=means, counts=counts, batch_sha=digest.hexdigest())
 
 
 @torch.inference_mode()

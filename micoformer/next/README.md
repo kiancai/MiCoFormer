@@ -1,20 +1,38 @@
-# GenusNEXT 训练和推理
+# MiCoFormer-NEXT-Genus-192
 
-用经过 SHA256 验收的源码执行 `python -m micoformer.next.run --help`。仅支持双 CUDA BF16、V4.5.1、固定先验与 fixed_log PMA。显式选定两张空闲卡后在独立执行目录运行，外部应先核对设备授权、输入和源码清单，保留标准输出 JSONL。每个 run 绑定一个新本地目录和一个预先创建的独占 SSH 接收目录。训练不会隐式启动。
+此分支在 e76f83b 的双视图训练入口上使用 V4.5.1 三分区、固定 B10R35 索引。训练全局 192，每张卡处理同一批的一个视图。Top512、fixed_log 输入与目标、MLM 20%、Query 10%、固定先验、标准 Encoder 和 fixed_log PMA 保持不变。模型导出仍使用 `micoformer.next.runtime.load_encoder` 与 `export_batch`。
 
-## 输入和训练时钟
+## 输入准备（CPU）
 
-`--inputs` 指向 V4.5.1 输入包。assets.json 是三个文件名到 SHA256 的映射，须由独立验收的清单产生。representatives.h5 的 X 是原始全库行号索引的 CSR。meta.npz 包含排序的 rows、对应的 lengths / gold、首轮 train 和固定 valid 的行号矩阵（负数补齐）、observed 词表、prior 先验和 tx / ti / tp / branch 树。calibration.json 中 weights 提供 mlm、continuous、presence 和 unifrac 的系数。实际训练每轮从相同的原始行池重新构建 GOLD 批次，恢复时按绝对步定位，验证不改变遮盖。
+在仓库根运行以下命令。环境变量 `SELECTION` 指向已经验收的 192 选样结果目录，含 SELECTION.json、CANDIDATE.json 和二者引用的数据。`BASE` 只需要原先已验收的 V4.5.1 meta.npz 与 representatives.h5。`INPUTS` 是要新建的独立目录。
 
-每次必须指定 `--revision`（已核验源码的完整提交号）、`--run`、`--target SSH_ALIAS:/absolute/run`、`--inputs` 和 `--until-step`（累计完成的绝对步数）。四种模式互斥。
+```bash
+python micoformer/next/prepare192.py --selection "$SELECTION" --base "$BASE" --output "$INPUTS"
+```
 
-- `--new` 从头开始，主干 200 × 10,039 步，上限含预热。
-- `--resume` 从同目录最近的完整状态接续，补发尚未验收的文件。对半写文件停止，由操作者先核验。
-- `--restore PATH --sha256 HEX` 将已验收的完整归档恢复到独立新目录。主干与降温分支都保留各自时钟。
-- `--fork PATH --sha256 HEX` 从主干稳定期状态在新目录分出 20 × 10,039 步降温。父检查点、目标目录都与子分支隔离。数据时钟继续前进。
+- 参考生成环境为 Python 3.11、NumPy 2.4.6。输入受 SHA256 限定。仅复用原始 CSR、先验、树和全体代表行号。生成后核对 assets.json 和 inputs192.EXPECTED。若首次 12 轮与冻结索引有任何差异，停止。远端传输需展开 representatives.h5 软链接，再核对四个文件的哈希。大文件不进入 Git。
+- 训练 1,573,349 条，后备词表只取训练行的 7,230 个属。每轮 8,194 个完整批次和 101 条尾批，共 8,195 步。内部测试 32,779 条取自旧 160 的训练范围，不能继承其训练状态。验证 32,810 条，保留原 206 批。测试单独固定为 205 批。评估批量上限均为 160。
+- 每轮固定 1,681 个同叶 F，574 个 96+96 的 A，819 个 64+64+64 的 B。部分标签批 P 用 48+144，余下进入按长度混合的批次。F 按叶内 35% 向下取整。A/B/P 限同一长度带和单 Study 连通组至多一半。轮换只在同叶同长度带内换位。为和选型实验保持一致，先按叶内 40% 预留 F，匹配 P、A、B 后再释放多余的 F。
+- 预生成 plans.npy 和 kinds.npy，分别记录每批 H5AD 原始行号和批型。末尾 -1 由加载器过滤。轮换依赖历史，按顺序准备 220 轮，训练只读。200 轮属于主干，额外 20 轮保证在主干末步分出独立降温时仍有计划。按完成步数除以 8,195 得到绝对轮和轮内批次偏移。训练掩码以原始行号与绝对轮为键，验证与测试分别使用固定的第 2、3 随机流。
 
-完整轮固定验证，每轮和中途指定终点回传完整状态，每五轮在日志中标记 milestone。接收端保留全部已验收版本，由实验归档策略决定长期保留范围。传输经 rsync 和 SSH，远端计算 SHA256 后无覆盖发布。失败重试耗尽即停止。本地最多同时保留上一份和一份待验状态，拿到匹配回执才回收上一份。完整状态包含优化器与随机状态，只能从可信来源加载。
+## 单独标定与训练
 
-## 下游
+仅在获准的双 CUDA BF16 设备上执行。先核对实际加载的源码和完整提交号 `REV`，选择两张空闲卡。程序不会自动选卡或回退到 CPU。初始梯度校准只读第 0 轮前 12 个训练批次，不创建优化器。命令只标定，不启动训练。
 
-从 `micoformer.next.runtime` 导入 `load_encoder(path, expected_sha256, device=...)` 与 `export_batch(model, genus_ids, abundance, padding_mask)`。输入取自 `next.data.sample_from_row`，使用未变换的 Top512 丰度，真实属 ID 从 2 起。返回同次编码的 768 维 sample、逐属 tokens、genus_ids 与 padding_mask。PAD 输出为零，做下游注意力时仍需排除 PAD。
+```bash
+python -m micoformer.next.calibration --inputs "$INPUTS" --revision "$REV"
+```
+
+结果写入新的 calibration.json，保留梯度内积矩阵、批次摘要和四个系数。沿用 Encoder 梯度比例 1、0.3、0.1，UniFrac 相对于其他目标合力为 0.0002。正式入口验证源码标识、输入、批次顺序与权重复算结果。跨机器恢复时保留完全相同的校准文件。
+
+启动训练必须显式指定以下参数。可先用 `python -m micoformer.next.run --help` 查看。保留标准输出 JSONL，传输和状态回执在本次独立目录中。
+
+- `--inputs`、`--revision`、`--run`、`--target SSH_ALIAS:/absolute/unique/run`、`--until-step` 必填。终点为已经完成的绝对步数。接收目录须预先创建且独占。
+- `--new` 从头开始，前 20,000 步线性预热，随后保持 1.5e-4。主干上限 1,639,000 步。无自动降温。
+- `--resume` 恢复本地最近的完整检查点并补发回执。`--restore PATH --sha256 HEX` 从可信的完整归档恢复到新目录。两者核验合同并恢复优化器状态和随机状态。分区、计划、校准、提交号和设备数必须一致。
+- `--fork PATH --sha256 HEX` 从主干稳定期检查点分出独立 163,900 步的降温分支，沿用绝对数据时钟。训练模式互斥。
+- 每轮固定验证。每轮和中途指定终点回传完整状态。每五轮标记 milestone。远端 SHA256 验收后才回收上一份，失败保留待验文件并停止。接收端保留已验收版本。
+
+## 最终内部测试
+
+选模结束后，才显式运行 `python -m micoformer.next.final_test`，需要 `--inputs`、`--revision`、`--checkpoint`、`--sha256` 和新的 `--output`。只读取可信的本版本完整检查点。训练每轮只调用验证，独立测试不参与权重标定或选模。测试来源不能支持对原 160 的共同盲测，也不能替代外部新注释宏基因组评估。

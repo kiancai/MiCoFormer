@@ -8,7 +8,7 @@ import subprocess
 import time
 import uuid
 
-from .runtime import sha256
+from .inputs192 import sha256
 
 
 class Receiver:
